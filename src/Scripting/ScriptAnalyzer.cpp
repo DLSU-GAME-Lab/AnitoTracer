@@ -406,6 +406,7 @@ private:
 
     std::string AnalyzeComponent(P::ComponentDeclContext* component) {
         m_fields.clear();
+        m_constFields.clear();
         m_methods.clear();
         m_refFields.clear();
 
@@ -424,6 +425,10 @@ private:
                 CheckName(field, name);
                 const T type = ResolveType(field->type(), false);
                 if (!m_fields.emplace(name, type).second) Report(field, "duplicate field '" + name + "'");
+                if (field->CONST()) {
+                    if (!field->expr()) Report(field, "constant field '" + name + "' needs an initializer");
+                    m_constFields.insert(name);
+                }
             } else if (auto* method = member->methodDecl()) {
                 const std::string name = method->name->getText();
                 CheckName(method, name);
@@ -500,11 +505,11 @@ private:
             if (declared == T::Prefab || declared == T::Transform) {
                 // Reference slots are resolved on every read so inspector edits and destroyed targets are seen.
                 init += ",\n          _f_" + name + "(" + slot + ")";
-                Emit("void* _f_" + name + ";");
+                Emit(std::string(field->CONST() ? "void* const " : "void* ") + "_f_" + name + ";");
                 m_refFields.insert(name);
             } else {
                 init += ",\n          " + name + "(*static_cast<" + Cpp(declared) + "*>(" + slot + "))";
-                Emit(Cpp(declared) + "& " + name + ";");
+                Emit(std::string(field->CONST() ? "const " : "") + Cpp(declared) + "& " + name + ";");
             }
             return;
         }
@@ -518,7 +523,8 @@ private:
             }
             value = "= " + v.c;
         }
-        Emit(Cpp(declared) + " " + name + " " + (value == "{}" ? "{}" : value) + ";");
+        const std::string constant = field->CONST() ? "const " : "";
+        Emit(constant + Cpp(declared) + " " + name + " " + (value == "{}" ? "{}" : value) + ";");
     }
 
     void EmitMethod(P::MethodDeclContext* method, std::string& invoke, std::string& call) {
@@ -609,7 +615,9 @@ private:
         m_ret = ret;
         m_loopDepth = 0;
         m_scopes.clear();
+        m_constScopes.clear();
         m_scopes.emplace_back();
+        m_constScopes.emplace_back();
         for (const auto& [name, type] : params) {
             if (!m_scopes.back().emplace(name, type).second) Report(block, "duplicate parameter '" + name + "'");
         }
@@ -623,13 +631,15 @@ private:
         Emit("}");
         *m_out += "\n";
         m_scopes.pop_back();
+        m_constScopes.pop_back();
     }
 
     // ---- scopes ----
 
-    void Declare(const std::string& name, T type, antlr4::ParserRuleContext* ctx) {
+    void Declare(const std::string& name, T type, antlr4::ParserRuleContext* ctx, bool constant = false) {
         CheckName(ctx, name);
         if (!m_scopes.back().emplace(name, type).second) Report(ctx, "'" + name + "' is already declared in this scope");
+        else if (constant) m_constScopes.back().insert(name);
     }
 
     bool Lookup(const std::string& name, T& out) const {
@@ -645,10 +655,32 @@ private:
         return false;
     }
 
+    bool IsConstant(const std::string& name) const {
+        for (size_t i = m_scopes.size(); i > 0; --i) {
+            if (m_scopes[i - 1].count(name)) return m_constScopes[i - 1].count(name) != 0;
+        }
+        return m_constFields.count(name) != 0;
+    }
+
+    bool IsConstantTarget(P::ExprContext* expr) const {
+        if (auto* primary = dynamic_cast<P::PrimaryExprContext*>(expr)) {
+            auto* id = dynamic_cast<P::IdentifierContext*>(primary->primary());
+            return id && IsConstant(id->ID()->getText());
+        }
+        if (auto* index = dynamic_cast<P::IndexExprContext*>(expr)) {
+            return IsConstantTarget(index->expr()[0]);
+        }
+        if (auto* member = dynamic_cast<P::MemberExprContext*>(expr)) {
+            return IsConstantTarget(member->expr());
+        }
+        return false;
+    }
+
     // ---- statements ----
 
     // Returns `Type name = init` for let statements and for-loop initialisers.
-    std::string CheckLet(antlr4::ParserRuleContext* ctx, antlr4::Token* nameToken, P::TypeContext* type, P::ExprContext* init) {
+    std::string CheckLet(antlr4::ParserRuleContext* ctx, antlr4::Token* nameToken, P::TypeContext* type,
+                         P::ExprContext* init, bool constant = false) {
         const V value = Check(init);
         T result = value.t;
         if (value.t == T::Void || IsStatic(value.t)) {
@@ -662,8 +694,8 @@ private:
             }
             result = declared;
         }
-        Declare(nameToken->getText(), result, ctx);
-        return Cpp(result) + " " + nameToken->getText() + " = " + value.c;
+        Declare(nameToken->getText(), result, ctx, constant);
+        return std::string(constant ? "const " : "") + Cpp(result) + " " + nameToken->getText() + " = " + value.c;
     }
 
     std::string CheckCondition(P::ExprContext* expr) {
@@ -674,10 +706,12 @@ private:
 
     void EmitScoped(P::StmtContext* stmt) {
         m_scopes.emplace_back();
+        m_constScopes.emplace_back();
         ++m_indent;
         CheckStmt(stmt);
         --m_indent;
         m_scopes.pop_back();
+        m_constScopes.pop_back();
     }
 
     // Each statement is validated as it is lowered, keeping diagnostics tied to original tokens.
@@ -685,14 +719,19 @@ private:
         if (auto* s = dynamic_cast<P::BlockStmtContext*>(stmt)) {
             Emit("{");
             m_scopes.emplace_back();
+            m_constScopes.emplace_back();
             ++m_indent;
             for (auto* inner : s->block()->stmt()) CheckStmt(inner);
             --m_indent;
             m_scopes.pop_back();
+            m_constScopes.pop_back();
             Emit("}");
         } else if (auto* s = dynamic_cast<P::LetStmtContext*>(stmt)) {
             Directive(s);
             Emit(CheckLet(s, s->name, s->type(), s->expr()) + ";");
+        } else if (auto* s = dynamic_cast<P::ConstStmtContext*>(stmt)) {
+            Directive(s);
+            Emit(CheckLet(s, s->name, s->type(), s->expr(), true) + ";");
         } else if (auto* s = dynamic_cast<P::IfStmtContext*>(stmt)) {
             Directive(s);
             Emit("if (" + CheckCondition(s->expr()) + ") {");
@@ -712,10 +751,12 @@ private:
             Emit("}");
         } else if (auto* s = dynamic_cast<P::ForStmtContext*>(stmt)) {
             m_scopes.emplace_back();
+            m_constScopes.emplace_back();
             std::string init, cond, step;
             if (auto* forInit = s->forInit()) {
                 init = forInit->assignment() ? ForAssignment(forInit->assignment())
-                                             : CheckLet(forInit, forInit->name, forInit->type(), forInit->expr());
+                                             : CheckLet(forInit, forInit->name, forInit->type(), forInit->expr(),
+                                                        forInit->CONST() != nullptr);
             }
             if (s->expr()) cond = CheckCondition(s->expr());
             if (s->assignment()) step = ForAssignment(s->assignment());
@@ -726,6 +767,7 @@ private:
             --m_loopDepth;
             Emit("}");
             m_scopes.pop_back();
+            m_constScopes.pop_back();
         } else if (auto* s = dynamic_cast<P::ReturnStmtContext*>(stmt)) {
             Directive(s);
             if (s->expr()) {
@@ -817,6 +859,10 @@ private:
         const auto sides = assignment->expr();
         const V left = Check(sides[0]);
         const V right = Check(sides[1]);
+        if (IsConstantTarget(sides[0])) {
+            Report(assignment, "cannot assign to constant");
+            return false;
+        }
         if (!IsLvalue(sides[0])) {
             Report(assignment, "left side of assignment cannot be assigned to");
             return false;
@@ -1181,6 +1227,8 @@ private:
     std::set<std::string> m_refFields;
     int m_tmp = 0;
     std::vector<std::map<std::string, T>> m_scopes;
+    std::vector<std::set<std::string>> m_constScopes;
+    std::set<std::string> m_constFields;
     T m_ret = T::Void;
     int m_loopDepth = 0;
     int m_quiet = 0;

@@ -18,7 +18,7 @@ member
     ;
 
 fieldDecl
-    : annotation* type name=ID (ASSIGN expr)? SEMI
+    : annotation* CONST? type name=ID (ASSIGN expr)? SEMI
     ;
 
 methodDecl
@@ -57,6 +57,7 @@ block : LBRACE stmt* RBRACE ;
 stmt
     : block                                                       # blockStmt
     | LET name=ID (COLON type)? ASSIGN expr SEMI                  # letStmt
+    | CONST name=ID (COLON type)? ASSIGN expr SEMI                # constStmt
     | IF LPAREN expr RPAREN stmt (ELSE stmt)?                     # ifStmt
     | WHILE LPAREN expr RPAREN stmt                               # whileStmt
     | FOR LPAREN forInit? SEMI expr? SEMI assignment? RPAREN stmt # forStmt
@@ -69,6 +70,7 @@ stmt
 
 forInit
     : LET name=ID (COLON type)? ASSIGN expr
+    | CONST name=ID (COLON type)? ASSIGN expr
     | assignment
     ;
 

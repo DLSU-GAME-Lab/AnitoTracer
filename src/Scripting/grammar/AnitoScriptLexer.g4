@@ -8,6 +8,7 @@ COMPONENT : 'component';
 ON        : 'on';
 FN        : 'fn';
 LET       : 'let';
+CONST     : 'const';
 IF        : 'if';
 ELSE      : 'else';
 WHILE     : 'while';

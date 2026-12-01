@@ -251,6 +251,11 @@ target_link_libraries(${CUR_TARGET_NAME}
 )
 
 if(BUILD_TESTING)
+	add_executable(script_language_tests tests/ScriptLanguageTests.cpp)
+	target_include_directories(script_language_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/sdk")
+	target_link_libraries(script_language_tests PRIVATE anito::scriptlang)
+	add_test(NAME script_language_tests COMMAND script_language_tests)
+
 	add_executable(script_api_layout_tests tests/ScriptApiLayoutTests.cpp)
 	add_dependencies(script_api_layout_tests anito_scriptapi_codegen)
 	target_include_directories(script_api_layout_tests PRIVATE
