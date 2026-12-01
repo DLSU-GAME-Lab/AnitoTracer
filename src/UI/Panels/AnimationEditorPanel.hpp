@@ -3,6 +3,7 @@
 #include "BasePanel.hpp"
 #include "AnimationEditor/AnimationEditorDocument.hpp"
 #include "HierarchyObject.hpp"
+#include "GUID.hpp"
 
 #include <filesystem>
 #include <memory>
@@ -36,13 +37,20 @@ namespace Diligent {
         void DrawToolbar();
         void DrawDopesheet();
         void DrawKeyInspector();
+        void DrawTargetBinding();
         void DrawCloseConfirmation();
         void PreviewAt(float time);
         void CapturePreviewState();
         void RestorePreviewState();
         void RecordCurrentTransform();
-        void AddKeyForSelection();
+        bool RecordTransform(Transform* transform);
+        void ToggleRecordMode();
+        void SetPlayhead(float time);
+        void DrawTransformControls();
         void AddTrackForSelectedObject();
+        void UpdateTargetLink();
+        void LinkTarget(HierarchyObject::Ref target, const std::string& reason);
+        void MarkTargetUnavailable(const std::string& reason);
         void BeginOpen(const std::filesystem::path& path);
         void FinishOpen(const std::filesystem::path& path);
         bool Save();
@@ -54,13 +62,24 @@ namespace Diligent {
         std::unique_ptr<AnimationEditor::EditorDocument> m_document;
         std::filesystem::path m_pendingPath;
         HierarchyObject::Ref m_target;
+        HierarchyObject::Ref m_lastAnimationTarget;
+        gbe::GUID m_targetGuid = gbe::GUID::Empty();
+        gbe::GUID m_lastAnimationTargetGuid = gbe::GUID::Empty();
         std::vector<TransformSnapshot> m_previewSnapshots;
         SelectedKey m_selected;
+        SelectedKey m_draggedKey;
         float m_playhead = 0.0f;
+        double m_recordFeedbackUntil = 0.0;
         bool m_playing = false;
+        bool m_scrubbing = false;
+        bool m_recordMode = false;
         bool m_previewActive = false;
+        bool m_targetAvailable = false;
+        bool m_followAnimationSelection = true;
+        float m_timelineZoom = 1.0f;
         bool m_openConfirmation = false;
         bool m_closeRequested = false;
         std::string m_status;
+        std::string m_targetStatus;
     };
 }

@@ -4,6 +4,7 @@
 #include "../../../../Objects/Components/Transform.hpp"
 #include "../../../../Objects/Components/ITeleportable.hpp"
 #include "../../../../Objects/Components/SubMeshComponent.hpp"
+#include "../../../Panels/AnimationEditor/AnimationRecordingContext.hpp"
 #include <imgui.h>
 #include <glm/gtc/type_ptr.hpp>
 
@@ -51,6 +52,7 @@ public:
                         transform->SyncChildrenPhysics();
                     }
                 }
+                Diligent::AnimationEditor::RecordingContext::NotifyTransformChanged(transform);
             }
         }
     }

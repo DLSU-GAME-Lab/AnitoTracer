@@ -50,6 +50,8 @@ set(${CUR_TARGET_NAME}_src
 	Panels/AnimationEditorPanel.hpp
 	Panels/AnimationEditor/AnimationEditorDocument.cpp
 	Panels/AnimationEditor/AnimationEditorDocument.hpp
+	Panels/AnimationEditor/AnimationRecordingContext.cpp
+	Panels/AnimationEditor/AnimationRecordingContext.hpp
 	Panels/ScriptEditor/CaretNavigator.cpp
 	Panels/ScriptEditor/CaretNavigator.hpp
 	Panels/ScriptEditor/EditorCommands.cpp
@@ -154,6 +156,7 @@ if(BUILD_TESTING)
 	add_executable(animation_editor_tests
 		Panels/AnimationEditor/tests/AnimationEditorTests.cpp
 		Panels/AnimationEditor/AnimationEditorDocument.cpp
+		Panels/AnimationEditor/AnimationRecordingContext.cpp
 		Panels/FileOpeners/AnimationFileOpener.cpp
 	)
 	target_link_libraries(animation_editor_tests PRIVATE anito::asset)

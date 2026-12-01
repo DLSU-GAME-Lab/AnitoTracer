@@ -2,6 +2,7 @@
 #include "../../Objects/Components/ITeleportable.hpp"
 #include "../../Objects/Components/Physics/PhysicsBase.hpp"
 #include "../../Objects/Components/SubMeshComponent.hpp"
+#include "../Panels/AnimationEditor/AnimationRecordingContext.hpp"
 
 #include <glm/gtc/type_ptr.hpp>
 
@@ -101,6 +102,7 @@ namespace Diligent {
                 transformComp->SetWorldScale(scale);
                 transformComp->SyncChildrenPhysics();
             }
+            AnimationEditor::RecordingContext::NotifyTransformChanged(transformComp);
         }
 
         if (!isUsingGizmo && m_WasUsingGizmo) {
@@ -201,6 +203,7 @@ namespace Diligent {
                     t->SetWorldRotation(newRot);
                     t->SyncChildrenPhysics();
                 }
+                AnimationEditor::RecordingContext::NotifyTransformChanged(t);
             }
         }
 

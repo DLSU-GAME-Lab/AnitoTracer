@@ -1,8 +1,10 @@
 #include "../AnimationEditorDocument.hpp"
 #include "../../FileOpeners/AnimationFileOpener.hpp"
+#include "../AnimationRecordingContext.hpp"
 
 #include <filesystem>
 #include <fstream>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -52,5 +54,13 @@ int main() {
     opened = false;
     opener(root / "clip.wav.ani");
     Check(!opened, ".anim opener accepted an unrelated metadata extension");
+
+    Transform* changedTransform = reinterpret_cast<Transform*>(static_cast<std::uintptr_t>(1));
+    Transform* receivedTransform = nullptr;
+    Diligent::AnimationEditor::RecordingContext::SetChangeHandler(
+        [&](Transform* transform) { receivedTransform = transform; });
+    Diligent::AnimationEditor::RecordingContext::NotifyTransformChanged(changedTransform);
+    Check(receivedTransform == changedTransform, "transform recording notification did not propagate");
+    Diligent::AnimationEditor::RecordingContext::SetChangeHandler({});
     return 0;
 }
