@@ -1,9 +1,9 @@
 #pragma once
 
 #include "BasePanel.hpp"
+#include "FileOpeners/FileOpener.hpp"
 
 #include <filesystem>
-#include <functional>
 #include <string>
 #include <vector>
 
@@ -12,7 +12,7 @@ namespace Diligent
     class FileExplorerPanel final : public BasePanel
     {
     public:
-        using Opener = std::function<void(const std::filesystem::path&)>;
+        using Opener = FileOpeners::Opener;
 
         explicit FileExplorerPanel(const std::string& name = "File Explorer");
         void Draw() override;
@@ -20,10 +20,11 @@ namespace Diligent
         void RegisterOpener(Opener opener);
         void SetRoot(const std::filesystem::path& root);
         const std::filesystem::path& GetCurrentDirectory() const { return m_CurrentDirectory; }
+        void RescanAssets();
 
     private:
         struct Action { std::function<bool()> undo; std::function<bool()> redo; };
-        enum class Dialog { None, NewFolder, Rename, Delete };
+        enum class Dialog { None, NewFolder, NewAnimation, Rename, Delete };
 
         void DrawToolbar();
         void DrawDirectoryContents();
@@ -34,11 +35,13 @@ namespace Diligent
         void BeginDialog(Dialog dialog, const std::string& text);
         void SyncProjectRoot();
         void NavigateTo(const std::filesystem::path& directory);
+        void OpenFile(const std::filesystem::path& path);
         void Select(const std::filesystem::path& path, bool additive);
         void OpenSelected();
         void CopySelection(bool cut);
         void PasteClipboard();
         void CreateFolder(const std::string& name);
+        void CreateAnimation(const std::string& name);
         void RenameSelected(const std::string& name);
         void DeleteSelection();
         void Undo();

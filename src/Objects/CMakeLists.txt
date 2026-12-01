@@ -7,14 +7,21 @@ set(${CUR_TARGET_NAME}_src
 	Components/ComponentBase.hpp
 	Components/Transform.cpp
 	Components/Transform.hpp
-	Components/Camera.cpp
-	Components/Camera.hpp
-	Components/EditorCamera.cpp
-	Components/EditorCamera.hpp
-	Components/GameCamera.cpp
-	Components/GameCamera.hpp
+
+	Components/Camera/Camera.cpp
+	Components/Camera/Camera.hpp
+	Components/Camera/EditorCamera.cpp
+	Components/Camera/EditorCamera.hpp
+	Components/Camera/GameCamera.cpp
+	Components/Camera/GameCamera.hpp
+
+	Components/MaterialOverrideComponent.cpp
+	Components/MaterialOverrideComponent.hpp
+
 	Components/ModelComponent.cpp
 	Components/ModelComponent.hpp
+	Components/SubMeshComponent.cpp
+	Components/SubMeshComponent.hpp
 	Components/ITeleportable.hpp
 
 	Components/Lights/LightBase.cpp
@@ -23,6 +30,8 @@ set(${CUR_TARGET_NAME}_src
 	Components/Lights/DirectionLight.hpp
 	Components/Lights/PointLight.cpp
 	Components/Lights/PointLight.hpp
+	Components/Lights/SpotLight.hpp
+	Components/Lights/AreaLight.hpp
 
 	Components/Physics/PhysicsBase.hpp
 	Components/Physics/PhysicsBase.cpp
@@ -31,30 +40,6 @@ set(${CUR_TARGET_NAME}_src
 	Components/Physics/StaticBody.hpp
 	Components/Physics/Collider.hpp
 	Components/Physics/Collider.cpp
-	Components/Gameplay/PlayerMovementComponent.hpp
-	Components/Gameplay/PlayerController.hpp
-	Components/Gameplay/PlayerController.cpp
-	Components/Gameplay/EnemyShipController.hpp
-	Components/Gameplay/EnemyShipController.cpp
-	Components/Gameplay/FloatingAsteroid.hpp
-	Components/Gameplay/FloatingAsteroid.cpp
-	Components/Gameplay/ShipWeapon.hpp
-	Components/Gameplay/ShipWeapon.cpp
-	Components/Gameplay/ShipProjectile.hpp
-	Components/Gameplay/ShipProjectile.cpp
-	Components/Gameplay/CinematicCameraFollower.hpp
-	Components/Gameplay/CinematicCameraFollower.cpp
-	Components/Gameplay/Health.hpp
-	Components/Gameplay/Health.cpp
-	Components/Gameplay/PrefabSphereSpawner.hpp
-	Components/Gameplay/PrefabSphereSpawner.cpp
-	Components/Gameplay/Auxiliary/VelocityAxisScaler.hpp
-	Components/Gameplay/Auxiliary/VelocityAxisScaler.cpp
-	
-	Components/Global/SceneChanger.cpp
-	Components/Global/SceneChanger.hpp
-	Components/Global/TeleportMainCamera.cpp
-	Components/Global/TeleportMainCamera.hpp
 
 	Components/Audio/AudioSourceComponent.hpp
 	Components/Audio/AudioSourceComponent.cpp
@@ -65,6 +50,9 @@ set(${CUR_TARGET_NAME}_src
 	Components/Particles/ParticleSystemComponent.cpp
 	Components/Particles/ParticleGather.hpp
 	Components/Particles/ParticleGather.cpp
+
+	Components/Animation/AnimationComponent.hpp
+	Components/Animation/AnimationComponent.cpp
 
 	HierarchyObject.hpp
 	HierarchyObject.cpp
@@ -103,3 +91,20 @@ target_link_libraries(${CUR_TARGET_NAME}
 )
 
 target_compile_definitions(${CUR_TARGET_NAME} PUBLIC ANITO_COMPONENT_INCLUDES="Components/ComponentIncludes.hpp")
+
+if(BUILD_TESTING)
+	add_executable(animation_component_tests
+		Components/Animation/tests/AnimationComponentTests.cpp
+		${CMAKE_SOURCE_DIR}/src/AudioImp.cpp
+	)
+	target_link_libraries(animation_component_tests
+		PRIVATE
+		anito::objects
+		anito::rendering
+		anito::physics
+		anito::ui
+		anito::scripting
+		assimp::assimp
+	)
+	add_test(NAME animation_component_tests COMMAND animation_component_tests)
+endif()

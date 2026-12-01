@@ -7,6 +7,7 @@
 #include "HierarchyObject.hpp"
 #include "AudioClip.hpp"
 #include "AssignableEvent/MethodRegistry.hpp"
+#include "ScriptApiRegistry.hpp"
 
 class AudioSourceComponent : public ComponentBase, public gbe::ITrigger<UpdateTrigger> {
 public:
@@ -41,6 +42,10 @@ public:
     // Plays the clip, then releases ownership so it keeps playing after this component is destroyed
     void PlayDetached();
 
+    // Sound Groups Setters / Getters
+    void SetSoundGroup(AudioManager::AudioGroupType soundGroupType);
+    AudioManager::AudioGroupType GetSoundGroup() const { return m_soundGroupType; }
+
     // Source Settings Setters / Getters
     void SetVolume(float soundVolume);
     float GetVolume() const { return m_soundVolume; }
@@ -69,6 +74,9 @@ private:
 
     GBE_SERIALIZE_FIELD(m_audioClip);
 
+    AudioManager::AudioGroupType m_soundGroupType = AudioManager::AudioGroupType::SFX;
+    GBE_SERIALIZE_FIELD(m_soundGroupType);
+
     float m_soundVolume = 100.0f;
     GBE_SERIALIZE_FIELD(m_soundVolume);
 
@@ -93,3 +101,14 @@ private:
 };
 
 GBE_REGISTER_SERIALIZED_TYPE(AudioSourceComponent, ComponentBase);
+
+ANITO_SCRIPT_TYPE(AudioSourceComponent, "audiosource", "anito::AudioSource", true, "audio");
+ANITO_SCRIPT_PROPERTY_RO(AudioSourceComponent, "audiosource", "hasClip", HasAudioClip);
+ANITO_SCRIPT_PROPERTY(AudioSourceComponent, "audiosource", "volume", GetVolume, SetVolume);
+ANITO_SCRIPT_PROPERTY(AudioSourceComponent, "audiosource", "loop", GetLoop, SetLoop);
+ANITO_SCRIPT_PROPERTY_DEFAULT(AudioSourceComponent, "audiosource", "pitch", GetPitch, SetPitch, 1.0f);
+ANITO_SCRIPT_PROPERTY(AudioSourceComponent, "audiosource", "spatialized", GetSpatialized, SetSpatialized);
+ANITO_SCRIPT_METHOD(AudioSourceComponent, "audiosource", "play", Play);
+ANITO_SCRIPT_METHOD(AudioSourceComponent, "audiosource", "stop", Stop);
+ANITO_SCRIPT_METHOD(AudioSourceComponent, "audiosource", "playDetached", PlayDetached);
+ANITO_SCRIPT_METHOD(AudioSourceComponent, "audiosource", "setDistance", SetDistance);

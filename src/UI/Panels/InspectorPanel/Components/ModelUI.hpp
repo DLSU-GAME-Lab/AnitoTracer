@@ -1,9 +1,11 @@
 #pragma once
 
 #include "IComponentUI.hpp"
+#include "MaterialOverrideUI.hpp"
 #include "../../../../Objects/Components/ModelComponent.hpp"
 #include "../../../PropertyDrawers/asset_drawer.hpp"
 #include <imgui.h>
+#include <glm/gtc/type_ptr.hpp>
 
 class ModelUI : public IComponentUI {
 public:
@@ -20,6 +22,14 @@ public:
         if (!model) {
             ImGui::TextDisabled("No model loaded.");
             return;
+        }
+
+        // Replace the material's properties on every submesh of the object
+        ImGui::Separator();
+        MaterialOverrideUI::DrawAll(modelComponent, nullptr);
+
+        if (model->SubMeshes.size() > 1) {
+            MaterialOverrideUI::DrawHint("Each submesh has a node under this object in the Hierarchy, where it can override these on its own.");
         }
 
         ImGui::Separator();

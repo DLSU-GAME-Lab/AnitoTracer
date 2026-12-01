@@ -6,23 +6,34 @@
 #include <compare>
 #include <filesystem>
 
+#include <glm/vec3.hpp>
+
 #include "Panels/BasePanel.hpp" 
 #include "MenuBar.hpp"
+#include "DockLayoutScaler.hpp"
 #include "Gizmos/GizmoDrawer.hpp"
 
 #include "Panels/HierarchyPanel.hpp"
 #include "Panels/UserSettingsPanel.hpp"
 #include "Panels/ProfilerPanel.hpp"
 #include "Panels/FileExplorerPanel.hpp"
+#include "Panels/ScriptEditorPanel.hpp"
+#include "Panels/AnimationEditorPanel.hpp"
+#include "Panels/FileOpeners/ScriptFileOpener.hpp"
+#include "Panels/FileOpeners/AnimationFileOpener.hpp"
 #include "Panels/InspectorPanel/InspectorPanel.hpp"
 
 #include "Panels/InspectorPanel/Components/TransformUI.hpp"
 #include "Panels/InspectorPanel/Components/CameraUI.hpp"
 #include "Panels/InspectorPanel/Components/DirectionalLightUI.hpp"
 #include "Panels/InspectorPanel/Components/PointLightUI.hpp"
+#include "Panels/InspectorPanel/Components/SpotLightUI.hpp"
+#include "Panels/InspectorPanel/Components/AreaLightUI.hpp"
 #include "Panels/InspectorPanel/Components/ModelUI.hpp"
+#include "Panels/InspectorPanel/Components/SubMeshUI.hpp"
 #include "Panels/InspectorPanel/Components/AudioSourceUI.hpp"
 #include "Panels/InspectorPanel/Components/ParticleSystemUI.hpp"
+#include "Panels/InspectorPanel/Components/AnimationComponentUI.hpp"
 
 #include "Panels/ViewportPanel/EditorPanel.hpp"
 #include "Panels/ViewportPanel/GamePanel.hpp"
@@ -52,6 +63,9 @@ namespace Diligent {
             m_Panels.push_back(std::move(panel));
         }
 
+        BasePanel* GetPanel(const std::string& name);
+        bool OpenPanel(const std::string& name);
+
         bool IsInitialized() const { return m_pImGuiRenderer != nullptr; }
 
         //Bridge function to set the selected object
@@ -79,7 +93,11 @@ namespace Diligent {
         bool SaveCurrentLayout(const std::string& name);
 
         void RegisterViewportPanels(std::function<ITextureView* ()> gameSrvGetter, std::function<ITextureView* ()> editorSrvGetter);
-        
+
+        // Whether each viewport is on screen this frame (not closed, collapsed or behind another dock tab)
+        bool IsEditorViewportShown() const { return m_pEditorPanel && m_pEditorPanel->IsViewportShown(); }
+        bool IsGameViewportShown() const { return m_pGamePanel && m_pGamePanel->IsViewportShown(); }
+
         void SetEditorViewportInfo(ImVec2 pos, ImVec2 size, bool hovered, bool focused) {
             m_EditorViewportPos = pos;
             m_EditorViewportSize = size;
@@ -104,13 +122,13 @@ namespace Diligent {
         bool IsGameViewportHovered() const { return m_IsGameViewportHovered; }
         bool IsGameViewportFocused() const { return m_IsGameViewportFocused; }
 
+        glm::vec3 ScriptWorldToScreen(const glm::vec3& world) const;
+        void ScriptFillRect(const glm::vec3& min, const glm::vec3& max, const glm::vec3& rgb, float alpha) const;
+        void ScriptDrawRect(const glm::vec3& min, const glm::vec3& max, const glm::vec3& rgb, float alpha,
+                            float thickness) const;
+
         // Brings the Game panel to the front and gives it input focus (e.g. when Play starts).
-        void RequestGameViewportFocus() { m_GameViewportFocusRequested = true; }
-        bool ConsumeGameViewportFocusRequest() {
-            bool requested = m_GameViewportFocusRequested;
-            m_GameViewportFocusRequested = false;
-            return requested;
-        }
+        void RequestGameViewportFocus();
 
     private:
         GUIManager() = default;
@@ -124,6 +142,10 @@ namespace Diligent {
         //Cache ref for laters
         HierarchyPanel* m_pHierarchyPanel = nullptr;
         FileExplorerPanel* m_pFileExplorerPanel = nullptr;
+        ScriptEditorPanel* m_pScriptEditorPanel = nullptr;
+        AnimationEditorPanel* m_pAnimationEditorPanel = nullptr;
+        GamePanel* m_pGamePanel = nullptr;
+        EditorPanel* m_pEditorPanel = nullptr;
         std::vector<FileExplorerPanel::Opener> m_FileOpeners;
 
         // Manage all UI windows dynamically
@@ -136,6 +158,7 @@ namespace Diligent {
         MenuBar m_MenuBar;
 
         std::string m_PendingLayout;
+        DockLayoutScaler m_DockLayoutScaler;
 
         //Gizmo Drawer instance
         GizmoDrawer m_GizmoDrawer;
@@ -148,8 +171,9 @@ namespace Diligent {
         ImVec2 m_GameViewportSize = { 0, 0 };
         bool m_IsGameViewportHovered = false;
         bool m_IsGameViewportFocused = false;
-        bool m_GameViewportFocusRequested = false;
         bool m_FrameStarted = false;
+
+        void GetScriptViewport(ImVec2& pos, ImVec2& size) const;
     };
 
 }

@@ -66,7 +66,9 @@ public:
 		currentProjectFile = projectFile;
 		projectEntryScene = projectInfo.entryscene;
 		projectSettings = projectInfo.settings;
-		AssetPipeline::IncludeFolder(currentProjectDir);
+		AudioManager::GetInstance().ApplyVolumes(projectSettings.audio.master_volume, 
+			projectSettings.audio.bgm_volume, projectSettings.audio.sfx_volume); // Apply saved volumes on load
+		AssetPipeline::IncludeProjectFolder(currentProjectDir);
 		savedSceneData = HierarchyManager::GetInstance().Serialize();
 		hasSavedSceneData = true;
 		return true;
@@ -208,8 +210,10 @@ public:
 		currentProjectFile = path;
 		projectEntryScene = newinfo.entryscene;
 		projectSettings = newinfo.settings;
+		AudioManager::GetInstance().ApplyVolumes(projectSettings.audio.master_volume, 
+			projectSettings.audio.bgm_volume, projectSettings.audio.sfx_volume); // Apply saved volumes on load
 
-		AssetPipeline::IncludeFolder(currentProjectDir);
+		AssetPipeline::IncludeProjectFolder(currentProjectDir);
 		LoadSceneNow(currentSceneFile);
 		
 	}

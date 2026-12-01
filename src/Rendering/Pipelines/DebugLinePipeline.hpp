@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BasePipeline.hpp"
+#include "Utils/DynamicVertexBuffer.hpp"
 #include <vector>
 
 namespace Diligent {
@@ -10,17 +11,14 @@ namespace Diligent {
     /// JoltDebugRenderer collected that frame.
     class DebugLinePipeline : public BasePipeline {
     public:
-        void InitializePipeline(IRenderDevice* pDevice, ISwapChain* _pSwapChain) override;
+        void InitializePipeline(IRenderDevice* pDevice, ISwapChain* pSwapChain) override;
 
         // Uploads the given line vertices and issues one Draw call.
         // Call after StartFrameRender (camera CB must already be set for this frame).
         void RenderLines(IDeviceContext* pContext, const std::vector<DebugLineVertex>& lines);
 
     private:
-        RefCntAutoPtr<IBuffer> m_pVertexBuffer;
-        Uint32 m_VertexBufferCapacity = 0;
-
-        void EnsureVertexBufferCapacity(IRenderDevice* pDevice, Uint32 requiredVertexCount);
+        DynamicVertexBuffer m_Vertices{ "Debug Line Vertex Buffer", sizeof(DebugLineVertex), 4096, static_cast<Uint32>(kMaxDebugLineVertices) };
     };
 
 }

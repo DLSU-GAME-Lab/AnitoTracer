@@ -1,14 +1,14 @@
 #pragma once
 
-#include "ComponentBase.hpp"
+#include "MaterialOverrideComponent.hpp"
 #include "Models/ModelManager.hpp"
 #include "AssetRef.hpp"
 
-class ModelComponent : public ComponentBase {
+class ModelComponent : public MaterialOverrideComponent {
 public:
     // Initializes the component with an optional loaded model and owner
     ModelComponent(gbe::AssetRef<Model> model = gbe::AssetRef<Model>(), gbe::IInstanceManager<HierarchyObject>::Ref owner = {})
-        : ComponentBase("ModelComponent", owner), m_model(model) {}
+        : MaterialOverrideComponent("ModelComponent", owner), m_model(model) {}
 
     ~ModelComponent() override = default;
 
@@ -46,11 +46,14 @@ public:
 
     const std::vector<Diligent::float4>& GetMaterialColors() const;
 
+    // The material overrides of this component (MaterialOverrideComponent) apply to every submesh of the model, replacing the
+    // material and texture values. A submesh with a node of its own in the hierarchy (SubMeshComponent) can override them again.
+
 private:
     gbe::AssetRef<Model> m_model;
     GBE_SERIALIZE_FIELD(m_model);
 
-    GBE_GENERATE_SERIALIZER_CONSTRUCTOR(ModelComponent, ComponentBase);
+    GBE_GENERATE_SERIALIZER_CONSTRUCTOR(ModelComponent, MaterialOverrideComponent);
 
 };
 

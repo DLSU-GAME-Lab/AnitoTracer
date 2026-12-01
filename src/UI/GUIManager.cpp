@@ -1,9 +1,12 @@
 #include "GUIManager.hpp"
+#include "Panels/InspectorPanel/Components/ScriptComponentUI.hpp"
 
+#include "../AppState.hpp"
 #include "Graphics/GraphicsEngine/interface/RenderDevice.h"
 #include "Graphics/GraphicsEngine/interface/DeviceContext.h"
 #include "Graphics/GraphicsEngine/interface/SwapChain.h"
 #include "Platforms/interface/NativeWindow.h"
+#include "../Objects/HierarchyManager.hpp"
 
 #if PLATFORM_WIN32
 #include <windows.h>
@@ -12,8 +15,11 @@
 
 #include "Imgui/interface/ImGuiDiligentRenderer.hpp"
 #include "Imgui/interface/ImGuiImplDiligent.hpp"
-#include "../Objects/Components/EditorCamera.hpp"
-#include "../Objects/Components/GameCamera.hpp"
+#include "../Objects/Components/Camera/EditorCamera.hpp"
+#include "../Objects/Components/Camera/GameCamera.hpp"
+#include <imgui.h>
+#include <imgui_internal.h>
+#include <glm/glm.hpp>
 #include <utility>
 #include <algorithm>
 
@@ -76,7 +82,10 @@ void Diligent::GUIManager::NewFrame(Uint32 width, Uint32 height, SURFACE_TRANSFO
         const auto path = GetLayoutsDirectory() / (m_PendingLayout + ".ini");
         m_PendingLayout.clear();
         if (std::filesystem::exists(path))
+        {
             ImGui::LoadIniSettingsFromDisk(path.string().c_str());
+            m_DockLayoutScaler.Reset();
+        }
     }
 
     m_pImGuiRenderer->NewFrame(width, height, transform);
@@ -89,19 +98,49 @@ void Diligent::GUIManager::DrawUI(bool& appRunning)
 {
     if (!m_pImGuiRenderer) return;
 
-    ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(), ImGuiDockNodeFlags_PassthruCentralNode, nullptr);
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    char hostName[32];
+    ImFormatString(hostName, sizeof(hostName), "WindowOverViewport_%08X", viewport->ID);
+    const ImGuiID dockspaceId = ImHashStr("DockSpace", 0, ImHashStr(hostName));
+    m_DockLayoutScaler.Prepare(dockspaceId, viewport->WorkSize);
+    ImGui::DockSpaceOverViewport(dockspaceId, viewport, ImGuiDockNodeFlags_PassthruCentralNode, nullptr);
+    m_DockLayoutScaler.Finish(dockspaceId);
 
     // Delegate menu bar rendering to the dedicated class
-    m_MenuBar.Draw(appRunning, m_Panels);
+    m_MenuBar.Draw(appRunning, m_Panels, m_pFileExplorerPanel);
 
     // Render all active dockable windows
     for (auto& panel : m_Panels)
     {
         if (panel->GetVisible())
         {
+            panel->PrepareDraw();
             panel->Draw();
         }
     }
+}
+
+BasePanel* Diligent::GUIManager::GetPanel(const std::string& name)
+{
+    const auto panel = std::find_if(m_Panels.begin(), m_Panels.end(),
+        [&name](const auto& candidate) { return candidate->GetName() == name; });
+    return panel == m_Panels.end() ? nullptr : panel->get();
+}
+
+bool Diligent::GUIManager::OpenPanel(const std::string& name)
+{
+    BasePanel* panel = GetPanel(name);
+    if (!panel)
+        return false;
+
+    panel->Open();
+    return true;
+}
+
+void Diligent::GUIManager::RequestGameViewportFocus()
+{
+    if (m_pGamePanel)
+        m_pGamePanel->Open();
 }
 
 // Render ImGui draw data to the Diligent context
@@ -123,6 +162,7 @@ void Diligent::GUIManager::Shutdown()
     // - Renderer device objects cleanup
     // - ImGui context destruction
     m_pImGuiRenderer.reset();
+    m_DockLayoutScaler.Reset();
 }
 
 void Diligent::GUIManager::InitializeDefaultPanels()
@@ -141,6 +181,18 @@ void Diligent::GUIManager::InitializeDefaultPanels()
         m_pFileExplorerPanel->RegisterOpener(std::move(opener));
     m_FileOpeners.clear();
     Diligent::GUIManager::GetInstance().AddPanel(std::move(fileExplorerPanel));
+
+    auto scriptEditorPanel = std::make_unique<Diligent::ScriptEditorPanel>("Script Editor");
+    m_pScriptEditorPanel = scriptEditorPanel.get();
+    m_pFileExplorerPanel->RegisterOpener(FileOpeners::CreateScriptFileOpener(
+        [panel = m_pScriptEditorPanel](const std::filesystem::path& path) { panel->OpenFile(path); }));
+    Diligent::GUIManager::GetInstance().AddPanel(std::move(scriptEditorPanel));
+
+    auto animationEditorPanel = std::make_unique<Diligent::AnimationEditorPanel>("Animation Editor");
+    m_pAnimationEditorPanel = animationEditorPanel.get();
+    m_pFileExplorerPanel->RegisterOpener(FileOpeners::CreateAnimationFileOpener(
+        [panel = m_pAnimationEditorPanel](const std::filesystem::path& path) { panel->OpenFile(path); }));
+    Diligent::GUIManager::GetInstance().AddPanel(std::move(animationEditorPanel));
 }
 
 void Diligent::GUIManager::InitializeComponentDrawers()
@@ -151,10 +203,15 @@ void Diligent::GUIManager::InitializeComponentDrawers()
     InspectorRegistry::GetInstance().RegisterUI<GameCamera, CameraUI>();
     InspectorRegistry::GetInstance().RegisterUI<DirectionalLight, DirectionalLightUI>();
     InspectorRegistry::GetInstance().RegisterUI<PointLight, PointLightUI>();
+    InspectorRegistry::GetInstance().RegisterUI<SpotLight, SpotLightUI>();
+    InspectorRegistry::GetInstance().RegisterUI<AreaLight, AreaLightUI>();
     InspectorRegistry::GetInstance().RegisterUI<ModelComponent, ModelUI>();
+    InspectorRegistry::GetInstance().RegisterUI<SubMeshComponent, SubMeshUI>();
     InspectorRegistry::GetInstance().RegisterUI<Collider, ColliderUI>();
     InspectorRegistry::GetInstance().RegisterUI<AudioSourceComponent, AudioSourceUI>();
+    InspectorRegistry::GetInstance().RegisterUI<ScriptComponent, ScriptComponentUI>();
     InspectorRegistry::GetInstance().RegisterUI<ParticleSystemComponent, ParticleSystemUI>();
+    InspectorRegistry::GetInstance().RegisterUI<AnimationComponent, AnimationComponentUI>();
 }
 
 void Diligent::GUIManager::SetSelectedObject(HierarchyObject::Ref obj)
@@ -194,8 +251,12 @@ void Diligent::GUIManager::DrawGizmos(CameraComponent* pActiveCamera, float x, f
 
 void Diligent::GUIManager::RegisterViewportPanels(std::function<ITextureView* ()> gameSrvGetter, std::function<ITextureView* ()> editorSrvGetter)
 {
-    AddPanel(std::make_unique<GamePanel>("Game Camera", std::move(gameSrvGetter)));
-    AddPanel(std::make_unique<EditorPanel>("Editor Camera", std::move(editorSrvGetter)));
+    auto gamePanel = std::make_unique<GamePanel>("Game Camera", std::move(gameSrvGetter));
+    auto editorPanel = std::make_unique<EditorPanel>("Editor Camera", std::move(editorSrvGetter));
+    m_pGamePanel = gamePanel.get();
+    m_pEditorPanel = editorPanel.get();
+    AddPanel(std::move(gamePanel));
+    AddPanel(std::move(editorPanel));
 }
 
 std::vector<std::string> Diligent::GUIManager::GetAvailableLayouts() const
@@ -231,4 +292,70 @@ void Diligent::GUIManager::RegisterFileOpener(FileExplorerPanel::Opener opener)
         m_pFileExplorerPanel->RegisterOpener(std::move(opener));
     else if (opener)
         m_FileOpeners.push_back(std::move(opener));
+}
+
+namespace {
+
+ImU32 ScriptColor(const glm::vec3& rgb, float alpha)
+{
+    const auto channel = [](float value) {
+        return static_cast<int>(std::clamp(value, 0.0f, 1.0f) * 255.0f);
+    };
+    return IM_COL32(channel(rgb.r), channel(rgb.g), channel(rgb.b), channel(alpha));
+}
+
+}
+
+void Diligent::GUIManager::GetScriptViewport(ImVec2& pos, ImVec2& size) const
+{
+    pos = ImVec2(0.0f, 0.0f);
+    size = ImGui::GetIO().DisplaySize;
+    if (!AppState::isReleaseBuild) {
+        pos = GetGameViewportPos();
+        size = GetGameViewportSize();
+    }
+}
+
+glm::vec3 Diligent::GUIManager::ScriptWorldToScreen(const glm::vec3& world) const
+{
+    constexpr float HiddenDepth = -1.0f;
+    glm::vec3 result{0.0f, 0.0f, HiddenDepth};
+    glm::mat4 view(1.0f), projection(1.0f);
+    HierarchyManager& hierarchy = HierarchyManager::GetInstance();
+    if (!hierarchy.GetMainCamera() || !hierarchy.GetMainCameraMatrices(view, projection)) return result;
+
+    ImVec2 pos, size;
+    GetScriptViewport(pos, size);
+    if (size.x <= 1.0f || size.y <= 1.0f) return result;
+
+    const glm::vec4 clip = projection * view * glm::vec4(world, 1.0f);
+    if (clip.w <= 0.0001f) return result;
+    const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+    const bool visible = ndc.z >= 0.0f && ndc.z <= 1.0f;
+    result = {pos.x + (ndc.x * 0.5f + 0.5f) * size.x,
+              pos.y + (1.0f - (ndc.y * 0.5f + 0.5f)) * size.y,
+              visible ? ndc.z : HiddenDepth};
+    return result;
+}
+
+void Diligent::GUIManager::ScriptFillRect(const glm::vec3& min, const glm::vec3& max, const glm::vec3& rgb,
+                                          float alpha) const
+{
+    ImVec2 pos, size;
+    GetScriptViewport(pos, size);
+    ImDrawList* list = ImGui::GetForegroundDrawList();
+    list->PushClipRect(pos, ImVec2(pos.x + size.x, pos.y + size.y), true);
+    list->AddRectFilled(ImVec2(min.x, min.y), ImVec2(max.x, max.y), ScriptColor(rgb, alpha));
+    list->PopClipRect();
+}
+
+void Diligent::GUIManager::ScriptDrawRect(const glm::vec3& min, const glm::vec3& max, const glm::vec3& rgb,
+                                          float alpha, float thickness) const
+{
+    ImVec2 pos, size;
+    GetScriptViewport(pos, size);
+    ImDrawList* list = ImGui::GetForegroundDrawList();
+    list->PushClipRect(pos, ImVec2(pos.x + size.x, pos.y + size.y), true);
+    list->AddRect(ImVec2(min.x, min.y), ImVec2(max.x, max.y), ScriptColor(rgb, alpha), 0.0f, 0, thickness);
+    list->PopClipRect();
 }

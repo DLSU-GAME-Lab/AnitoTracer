@@ -78,6 +78,22 @@ namespace Diligent {
                 CreateEmptyObject(parent);
             }
 
+            if (m_PendingLightType != 0) {
+                const auto parent = m_PendingLightParent;
+                const int lightType = m_PendingLightType;
+                m_PendingLightParent = nullptr;
+                m_PendingLightType = 0;
+                CreateLightObject(lightType, parent);
+            }
+
+            if (!m_PendingPrimitiveName.empty()) {
+                const auto parent = m_PendingPrimitiveParent;
+                const std::string name = std::move(m_PendingPrimitiveName);
+                m_PendingPrimitiveName.clear();
+                m_PendingPrimitiveParent = nullptr;
+                CreatePrimitiveObject(name, parent);
+            }
+
             ResolvePendingRangeSelection();
 
             ImVec2 emptySpaceSize = ImGui::GetContentRegionAvail();
@@ -91,6 +107,8 @@ namespace Diligent {
                 if (ImGui::MenuItem("Create Empty")) {
                     CreateEmptyObject(nullptr);
                 }
+                DrawAddLightMenu(nullptr);
+                DrawAddPrimitiveMenu(nullptr);
                 if (ImGui::MenuItem("Paste", "Ctrl+V",
                     false, HierarchyManager::GetInstance().HasCopiedObject())) {
                     PasteAndSelect(nullptr);
@@ -257,6 +275,104 @@ namespace Diligent {
         SetSelectedObject(created);
     }
 
+    void HierarchyPanel::DrawAddLightMenu(HierarchyObject::Ref parent)
+    {
+        if (!ImGui::BeginMenu("Add Light")) return;
+        if (ImGui::MenuItem("Add Point Light")) {
+            m_PendingLightType = 1;
+            m_PendingLightParent = parent;
+        }
+        if (ImGui::MenuItem("Add Directional Light")) {
+            m_PendingLightType = 2;
+            m_PendingLightParent = parent;
+        }
+        if (ImGui::MenuItem("Add Spot Light")) {
+            m_PendingLightType = 3;
+            m_PendingLightParent = parent;
+        }
+        if (ImGui::MenuItem("Add Area Light")) {
+            m_PendingLightType = 4;
+            m_PendingLightParent = parent;
+        }
+        ImGui::EndMenu();
+    }
+
+    void HierarchyPanel::CreateLightObject(int lightType, HierarchyObject::Ref parent)
+    {
+        auto& hierarchy = HierarchyManager::GetInstance();
+        hierarchy.BeginUndoableAction();
+        auto& factory = ObjectFactory::GetInstance();
+        HierarchyObject::Ref created;
+        switch (lightType) {
+        case 2:  created = factory.CreateDirectionalLightObject("Directional Light"); break;
+        case 3:  created = factory.CreateSpotLightObject("Spot Light"); break;
+        case 4:  created = factory.CreateAreaLightObject("Area Light"); break;
+        default: created = factory.CreatePointLightObject("Point Light"); break;
+        }
+        const bool parented = !parent || hierarchy.ReparentObject(created, parent);
+
+        if (parented) {
+            Transform* transform = created.GetPtr()->GetTransform();
+            if (parent) {
+                transform->SetPosition(glm::vec3(0.0f));
+            }
+            else if (auto* camera = hierarchy.GetEditorCamera()) {
+                transform->SetWorldPosition(camera->GetPivotPosition());
+            }
+        }
+        hierarchy.EndUndoableAction();
+
+        if (!parented) {
+            std::cerr << "Unable to parent the new light in the hierarchy." << std::endl;
+            return;
+        }
+
+        SetSelectedObject(created);
+    }
+
+    void HierarchyPanel::DrawAddPrimitiveMenu(HierarchyObject::Ref parent)
+    {
+        if (!ImGui::BeginMenu("Add Primitive")) return;
+        static const char* const kPrimitives[] = { "Capsule", "Cube", "Sphere", "Plane" };
+        for (const char* name : kPrimitives) {
+            if (ImGui::MenuItem(name)) {
+                m_PendingPrimitiveName = name;
+                m_PendingPrimitiveParent = parent;
+            }
+        }
+        ImGui::EndMenu();
+    }
+
+    void HierarchyPanel::CreatePrimitiveObject(const std::string& name, HierarchyObject::Ref parent)
+    {
+        auto& hierarchy = HierarchyManager::GetInstance();
+        hierarchy.BeginUndoableAction();
+        std::string lower = name;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const auto created = ObjectFactory::GetInstance().CreateModelObject(
+            name, "Assets/Primitives/" + lower + ".obj");
+        const bool parented = !parent || hierarchy.ReparentObject(created, parent);
+
+        if (parented) {
+            Transform* transform = created.GetPtr()->GetTransform();
+            if (parent) {
+                transform->SetPosition(glm::vec3(0.0f));
+            }
+            else if (auto* camera = hierarchy.GetEditorCamera()) {
+                transform->SetWorldPosition(camera->GetPivotPosition());
+            }
+        }
+        hierarchy.EndUndoableAction();
+
+        if (!parented) {
+            std::cerr << "Unable to parent the new primitive in the hierarchy." << std::endl;
+            return;
+        }
+
+        SetSelectedObject(created);
+    }
+
     void HierarchyPanel::ResolvePendingRangeSelection()
     {
         const HierarchyObject::Ref target = m_PendingRangeTarget;
@@ -315,11 +431,21 @@ namespace Diligent {
 
         // Render the node using the object's memory address as a unique ID
         const bool isPrefabInstance = node.GetPtr()->IsPrefabInstance();
+        // A node that stands for one submesh of its parent's model (HierarchyManager::SyncSubMeshNodes). It belongs to that
+        // object: it can't be deleted, copied or moved out, unless the model changed and it stands for no submesh any more.
+        const SubMeshComponent* subMesh = node.GetPtr()->GetComponent<SubMeshComponent>();
+        const bool isLiveSubMesh = subMesh && !subMesh->IsOrphaned();
         const bool renaming = m_RenameTarget == node;
+        const char* suffix = "";
+        if (!renaming) {
+            if (isPrefabInstance) suffix = " [Prefab]";
+            else if (isLiveSubMesh) suffix = " [Submesh]";
+            else if (subMesh) suffix = " [Submesh: unused]";
+        }
         bool nodeOpen = ImGui::TreeNodeEx(
             (void*)node.GetID(), flags, "%s%s",
             renaming ? "##RenameNode" : node.GetPtr()->GetName().c_str(),
-            (!renaming && isPrefabInstance) ? " [Prefab]" : "");
+            suffix);
         m_VisibleOrder.push_back(node);
         const bool nodeClicked = !renaming && ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen();
 
@@ -401,13 +527,16 @@ namespace Diligent {
                 m_PendingCreateEmpty = true;
             }
 
+            DrawAddLightMenu(node);
+            DrawAddPrimitiveMenu(node);
+
             if (ImGui::MenuItem("Create Empty as Sibling"))
             {
                 m_PendingCreateParent = node.GetPtr()->GetParent();
                 m_PendingCreateEmpty = true;
             }
 
-            if (ImGui::MenuItem("Copy", "Ctrl+C"))
+            if (ImGui::MenuItem("Copy", "Ctrl+C", false, !isLiveSubMesh))
             {
                 HierarchyManager::GetInstance().CopyObjects(GetSelectedRoots());
             }
@@ -418,7 +547,7 @@ namespace Diligent {
                 PasteAndSelect(node);
             }
 
-            if (ImGui::MenuItem("Create Prefab Asset"))
+            if (ImGui::MenuItem("Create Prefab Asset", nullptr, false, !isLiveSubMesh))
             {
                 PrefabFeature::GetInstance().CreatePrefabAsset(node);
                 SetSelectedObject(node);
@@ -444,7 +573,17 @@ namespace Diligent {
             }
 
             ImGui::Separator();
-            if (ImGui::MenuItem("Delete Object", "Del"))
+            if (isLiveSubMesh)
+            {
+                // The node goes with its object; what can be undone here is what was overridden on it
+                if (ImGui::MenuItem("Reset Submesh Overrides", nullptr, false, node.GetPtr()->GetComponent<SubMeshComponent>()->HasAnyOverride()))
+                {
+                    HierarchyManager::GetInstance().BeginUndoableAction();
+                    node.GetPtr()->GetComponent<SubMeshComponent>()->ClearOverrides();
+                    HierarchyManager::GetInstance().EndUndoableAction();
+                }
+            }
+            if (ImGui::MenuItem("Delete Object", "Del", false, !isLiveSubMesh))
             {
                 if (IsSelected(node))
                 {

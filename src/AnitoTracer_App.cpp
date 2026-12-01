@@ -20,14 +20,18 @@
 
 #include "ObjectSystems/Event/Example/Print_OnSceneLoad.hpp"
 #include "ObjectSystems/Event/Example/Print_OnObjectAny.hpp"
+#include "ObjectSystems/Event/Example/PlayerInput.hpp"
 #include "Asset/ProjectLoader.hpp"
+#include "ScriptRegistry.hpp"
+#include "ScriptModule.hpp"
+#include "ScriptBuildDriver.hpp"
 
 #include "AppConfig.hpp"
 #include "AppState.hpp"
 #include "Input/ImguiBridge.hpp"
 
 #include "UI/CursorManager.hpp"
-#include "Objects/Components/EditorCamera.hpp"
+#include "Objects/Components/Camera/EditorCamera.hpp"
 
 #include ANITO_EVENT_INCLUDES
 #include ANITO_COMPONENT_INCLUDES
@@ -201,6 +205,9 @@ bool AnitoTracer_App::InitEngine()
     IEngineFactoryVk* pFactoryVk = Diligent::LoadAndGetEngineFactoryVk();
     EngineVkCreateInfo engineCI;
     engineCI.Features.RayTracing = Diligent::DEVICE_FEATURE_STATE_OPTIONAL;
+    // Lets a shader pick a texture out of an array per pixel, which reflection rays need to shade whatever they hit
+    // (SceneGeometryPool). Without it reflections show the sky only.
+    engineCI.Features.ShaderResourceRuntimeArrays = Diligent::DEVICE_FEATURE_STATE_OPTIONAL;
 
 #if defined(_DEBUG) || defined(DEBUG)
     // Enable the Vulkan validation layer in debug builds so driver-specific
@@ -280,6 +287,8 @@ void AnitoTracer_App::InitManagers()
     
     AssetPipeline::IncludeFolder("Assets");
 
+    ScriptRegistry::GetInstance().Initialize();
+
     if (AppConfig::entry_project.size() > 0)
         ProjectLoader::LoadProject(AppConfig::entry_project);
     if (AppConfig::entry_scene.size() > 0)
@@ -336,6 +345,18 @@ void AnitoTracer_App::Update()
 
     if (!m_AppRunning) return;
 
+    const auto projectDirectory = ProjectLoader::GetCurrentProjectDir();
+    // Drive the live-script pipeline from the editor update: discover source, build generated C++,
+    // then poll the module so successful builds become active without restarting the editor.
+    ScriptRegistry::GetInstance().SetProjectDirectory(projectDirectory);
+    ScriptRegistry::GetInstance().Refresh();
+    ScriptBuildDriver::GetInstance().SetProjectDirectory(projectDirectory);
+    ScriptBuildDriver::GetInstance().Poll();
+    ScriptModule::GetInstance().SetModulePath(projectDirectory.empty()
+        ? std::filesystem::path{}
+        : projectDirectory / "Library" / "Scripts" / "Scripts.dll");
+    ScriptModule::GetInstance().Poll();
+
     const auto& SCDesc = m_pSwapChain->GetDesc();
     GUIManager& imguiManager = GUIManager::GetInstance();
 
@@ -357,8 +378,11 @@ void AnitoTracer_App::Update()
 
     if (!AppState::isReleaseBuild)
     {
-        m_pGameTarget->Create(m_pDevice, SCDesc.Width, SCDesc.Height, SCDesc.ColorBufferFormat, SCDesc.DepthBufferFormat);
-        m_pEditorTarget->Create(m_pDevice, SCDesc.Width, SCDesc.Height, SCDesc.ColorBufferFormat, SCDesc.DepthBufferFormat);
+        // Both views render at the resolution picked in the viewport panels / User Settings, independent of the window size
+        const RenderResolution& resolution = UserSettings::GetInstance().GetResolution();
+        // The game view is shown with the colors a player gets (shownInUI, see RenderTarget::Create)
+        m_pGameTarget->Create(m_pDevice, resolution.Width, resolution.Height, SCDesc.ColorBufferFormat, SCDesc.DepthBufferFormat, 1, true);
+        m_pEditorTarget->Create(m_pDevice, resolution.Width, resolution.Height, SCDesc.ColorBufferFormat, SCDesc.DepthBufferFormat);
     }
 
     //============//TIME//============//
@@ -406,6 +430,11 @@ void AnitoTracer_App::Update()
     //===============//EVENTS//===============//
     SceneManager::GetInstance().ProcessPendingSceneChange();
 
+    // Every submesh of a model that has several gets a node in the hierarchy. Editor only: a scene that plays is the scene as saved.
+    if (!AppState::isPlaying) {
+        HierarchyManager::GetInstance().SyncSubMeshNodes();
+    }
+
     ForwardImGuiInputToSystem();
     gbe::InputSystem::Update();
 
@@ -439,8 +468,8 @@ void AnitoTracer_App::Render()
 
     RenderData renderData;
     HierarchyManager::GetInstance().GetMainCameraMatrices(renderData.ViewMatrix, renderData.ProjectionMatrix);
-    HierarchyManager::GetInstance().GatherRenderModels(renderData.Models);
-    HierarchyManager::GetInstance().GatherLightData(renderData.Lights);
+    HierarchyManager::GetInstance().GatherRenderModels(renderData.Models, ProjectLoader::GetProjectSettings().materials);
+    HierarchyManager::GetInstance().GatherLightData(renderData.Lights, ProjectLoader::GetProjectSettings().physical_lights);
     GatherParticleBatches(renderData.Particles);
 
     const auto& SCDesc = m_pSwapChain->GetDesc();
@@ -453,19 +482,27 @@ void AnitoTracer_App::Render()
     }
     else
     {
-        RendererManager::GetInstance().RenderToTarget(m_pGameTarget, renderData);
+        GUIManager& gui = GUIManager::GetInstance();
 
-        RenderData editorRenderData;
-        HierarchyManager::GetInstance().GetEditorCameraMatrices(editorRenderData.ViewMatrix, editorRenderData.ProjectionMatrix);
-        editorRenderData.Models = renderData.Models;
-        editorRenderData.Lights = renderData.Lights;
-        editorRenderData.Particles = renderData.Particles;
-
-        if (ProjectLoader::GetProjectSettings().debug.show_physics_collider_wireframes) {
-            editorRenderData.DebugLines = PhysicsEngine::GetInstance().Get().GetDebugLines();
+        // Views whose panel is closed, collapsed or behind another dock tab aren't rendered
+        if (gui.IsGameViewportShown()) {
+            RendererManager::GetInstance().RenderGameView(m_pGameTarget, renderData);
         }
 
-        RendererManager::GetInstance().RenderToTarget(m_pEditorTarget, editorRenderData);
+        RenderData editorRenderData;
+        const bool editorShown = gui.IsEditorViewportShown();
+        if (editorShown) {
+            HierarchyManager::GetInstance().GetEditorCameraMatrices(editorRenderData.ViewMatrix, editorRenderData.ProjectionMatrix);
+            editorRenderData.Models = renderData.Models;
+            editorRenderData.Lights = renderData.Lights;
+            editorRenderData.Particles = renderData.Particles;
+
+            if (ProjectLoader::GetProjectSettings().debug.show_physics_collider_wireframes) {
+                editorRenderData.DebugLines = PhysicsEngine::GetInstance().Get().GetDebugLines();
+            }
+
+            RendererManager::GetInstance().RenderEditorView(m_pEditorTarget, editorRenderData);
+        }
 
         // Clear the main window backbuffer so ImGui has a clean background
         ITextureView* pBackBufferRTV = m_pSwapChain->GetCurrentBackBufferRTV();
@@ -475,7 +512,7 @@ void AnitoTracer_App::Render()
         m_pImmediateContext->ClearRenderTarget(pBackBufferRTV, clearColor, Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
         m_pImmediateContext->ClearDepthStencil(pDefaultDSV, Diligent::CLEAR_DEPTH_FLAG, 1.0f, 0, Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
 
-        HandleObjectPicking(SCDesc, editorRenderData);
+        if (editorShown) HandleObjectPicking(SCDesc, editorRenderData);
     }
 
     GUIManager::GetInstance().Render(m_pImmediateContext);

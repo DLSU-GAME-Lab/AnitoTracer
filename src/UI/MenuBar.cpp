@@ -5,16 +5,19 @@
 
 #include "FileDialogue.hpp"
 #include "RendererManager.hpp"
+#include "Pipelines/Utils/ScenePipelineRegistry.hpp"
 
 #include "CreateInstance.hpp"
 #include "../AppState.hpp"
 #include "GUIManager.hpp"
+#include "Panels/FileExplorerPanel.hpp"
 
 #include "Event/EventSystem.hpp"
 
 namespace Diligent {
 
-    void MenuBar::Draw(bool& appRunning, const std::vector<std::unique_ptr<BasePanel>>& panels)
+    void MenuBar::Draw(bool& appRunning, const std::vector<std::unique_ptr<BasePanel>>& panels,
+        FileExplorerPanel* fileExplorer)
     {
         bool openSaveLayoutPopup = false;
         if (ImGui::BeginMainMenuBar())
@@ -52,6 +55,10 @@ namespace Diligent {
                 {
                     std::string outPath = gbe::FileDialogue::GetFilePath(gbe::FileDialogue::OPEN, "ascene");
                     ProjectLoader::RequestSceneLoad(outPath);
+                }
+                if (ImGui::MenuItem("Rescan Current Folder for Assets", "Ctrl+R", false, fileExplorer != nullptr))
+                {
+                    fileExplorer->RescanAssets();
                 }
                 ImGui::EndMenu();
             }
@@ -93,28 +100,16 @@ namespace Diligent {
                 bool rtSupported = RendererManager::GetInstance().IsRayTracingSupported();
                 auto currentRenderer = UserSettings::GetInstance().GetRendererType();
 
-                if (ImGui::MenuItem("Basic Lit Pipeline", nullptr, currentRenderer == Diligent::PipelineType::BASIC_LIT))
+                for (const Diligent::ScenePipelineInfo& pipeline : Diligent::ScenePipelineRegistry::GetAll())
                 {
-                    gbe::EventSystem::DispatchTo(
-                        EVENT_RENDER_CHANGE,
-                        std::make_unique<RendererChangeArgs>(Diligent::PipelineType::BASIC_LIT)
-                    );
-                }
-
-                if (ImGui::MenuItem("Deferred Pipeline", nullptr, currentRenderer == Diligent::PipelineType::DEFERRED))
-                {
-                    gbe::EventSystem::DispatchTo(
-                        EVENT_RENDER_CHANGE,
-                        std::make_unique<RendererChangeArgs>(Diligent::PipelineType::DEFERRED)
-                    );
-                }
-
-                if (ImGui::MenuItem("Hybrid Pipeline (RayTraced)", nullptr, currentRenderer == Diligent::PipelineType::HYBRID, rtSupported))
-                {
-                    gbe::EventSystem::DispatchTo(
-                        EVENT_RENDER_CHANGE,
-                        std::make_unique<RendererChangeArgs>(Diligent::PipelineType::HYBRID)
-                    );
+                    const bool available = rtSupported || !pipeline.RequiresRayTracing;
+                    if (ImGui::MenuItem(pipeline.DisplayName, nullptr, currentRenderer == pipeline.Type, available))
+                    {
+                        gbe::EventSystem::DispatchTo(
+                            EVENT_RENDER_CHANGE,
+                            std::make_unique<RendererChangeArgs>(pipeline.Type)
+                        );
+                    }
                 }
 
                 ImGui::EndMenu();
@@ -124,7 +119,14 @@ namespace Diligent {
             {
                 for (const auto& panel : panels)
                 {
-                    ImGui::MenuItem(panel->GetName().c_str(), NULL, &panel->GetVisible());
+                    bool visible = panel->GetVisible();
+                    if (ImGui::MenuItem(panel->GetName().c_str(), nullptr, visible))
+                    {
+                        if (visible)
+                            panel->SetVisible(false);
+                        else
+                            panel->Open();
+                    }
                 }
                 ImGui::Separator();
                 if (ImGui::BeginMenu("Layouts"))
@@ -193,6 +195,13 @@ namespace Diligent {
             !ImGui::GetIO().WantTextInput)
         {
             ProjectLoader::QuickSave();
+        }
+
+        if (fileExplorer && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyShift &&
+            !ImGui::GetIO().KeyAlt && !ImGui::GetIO().KeySuper &&
+            ImGui::IsKeyPressed(ImGuiKey_R, false) && !ImGui::GetIO().WantTextInput)
+        {
+            fileExplorer->RescanAssets();
         }
 
         if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_N) &&
