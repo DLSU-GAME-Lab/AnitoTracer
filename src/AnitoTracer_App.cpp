@@ -25,6 +25,7 @@
 #include "ScriptRegistry.hpp"
 #include "ScriptModule.hpp"
 #include "ScriptBuildDriver.hpp"
+#include "ThreadManager.hpp"
 
 #include "AppConfig.hpp"
 #include "AppState.hpp"
@@ -119,6 +120,9 @@ bool AnitoTracer_App::Initialize(HINSTANCE hInstance, int nCmdShow)
     AppState::isPlaying = AppConfig::release;
 
     SubscribeToStandardEvents();
+
+    // Before anything that might hand work to another thread. This thread becomes the main thread.
+    ThreadManager::GetInstance().Initialize();
 
     if (!InitWindow(hInstance, nCmdShow)) return false;
     if (!InitEngine()) return false;
@@ -276,7 +280,17 @@ void AnitoTracer_App::SubscribeToStandardEvents()
         this
     );
 
+    m_OnThreadFailedSub = ScopedSubscription::Create<ThreadEventArgs>(
+        EVENT_THREAD_FAILED,
+        &AnitoTracer_App::HandleThreadFailed,
+        this
+    );
 
+    m_OnJobFailedSub = ScopedSubscription::Create<JobEventArgs>(
+        EVENT_JOB_FAILED,
+        &AnitoTracer_App::HandleJobFailed,
+        this
+    );
 }
 
 void AnitoTracer_App::InitManagers()
@@ -344,6 +358,9 @@ void AnitoTracer_App::Update()
 #endif
 
     if (!m_AppRunning) return;
+
+    // Work and events handed over by other threads
+    ThreadManager::GetInstance().PumpMainThread();
 
     const auto projectDirectory = ProjectLoader::GetCurrentProjectDir();
     // Drive the live-script pipeline from the editor update: discover source, build generated C++,
@@ -593,6 +610,16 @@ void AnitoTracer_App::HandleStopPlay(const gbe::EventArgs *args)
     AudioManager::GetInstance().ClearAudio();
 }
 
+void AnitoTracer_App::HandleThreadFailed(const ThreadEventArgs* args)
+{
+    std::cerr << "[Threading] Thread '" << args->threadName << "' failed: " << args->error << std::endl;
+}
+
+void AnitoTracer_App::HandleJobFailed(const JobEventArgs* args)
+{
+    std::cerr << "[Threading] Job '" << args->jobName << "' failed on " << args->threadName << ": " << args->error << std::endl;
+}
+
 void AnitoTracer_App::HandleWindowResizeEvent(const WindowResizeArgs* args)
 {
     std::cout << "EVENT_ONWINDOWRESIZE: SwapChain resized to "
@@ -603,6 +630,9 @@ void AnitoTracer_App::HandleWindowResizeEvent(const WindowResizeArgs* args)
 
 void AnitoTracer_App::Shutdown()
 {
+    // Before anything is torn down: queued jobs finish and no other thread is left using the engine
+    ThreadManager::GetInstance().Shutdown();
+
 	HierarchyManager::GetInstance().Clear();
 
     if (m_pImmediateContext) m_pImmediateContext->Flush();

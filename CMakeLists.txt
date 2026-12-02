@@ -65,6 +65,7 @@ add_subdirectory(src/Rendering)
 add_subdirectory(src/Tools)
 
 add_subdirectory(src/Audio)
+add_subdirectory(src/Threading)
 
 # Add source to this project's executable.
 add_executable (AnitoTracer_Rebuild WIN32 "src/UserSettings.hpp" "AnitoTracer_Rebuild.cpp" "AnitoTracer_Rebuild.h" "src/AnitoTracer_App.hpp" "src/AnitoTracer_App.cpp"
@@ -114,6 +115,7 @@ target_link_libraries(AnitoTracer_Rebuild PRIVATE
                 anito::asset
                 anito::scripting
                 anito::event
+                anito::threading
 )
 
 set(SHADER_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Shaders")
