@@ -27,3 +27,12 @@
 // Argument types are in Args/AssetLoadEventArgs.hpp
 #define EVENT_ASSET_LOAD_FAILED "ONASSETLOADFAILED"  // AssetLoadEventArgs: preparing or committing an asset threw
 #define EVENT_ASSET_LOADS_IDLE "ONASSETLOADSIDLE"    // AssetLoadsIdleArgs: every asset handed to the loader is committed
+
+// Loading project and scene files. Raised by ProjectSceneLoadManager, always on the main thread, in the order the files are applied.
+// Argument type is in Args/FileLoadEventArgs.hpp
+#define EVENT_PROJECT_LOAD_STARTED "ONPROJECTLOADSTARTED"      // FileLoadEventArgs: the request was made and a job thread is reading the project file
+#define EVENT_PROJECT_LOAD_COMPLETED "ONPROJECTLOADCOMPLETED"  // FileLoadEventArgs: the project file is read and applied; its entry scene follows
+#define EVENT_PROJECT_LOAD_FAILED "ONPROJECTLOADFAILED"        // FileLoadEventArgs: the file couldn't be read or taken over; the project is as it was
+#define EVENT_SCENE_LOAD_STARTED "ONSCENELOADSTARTED"          // FileLoadEventArgs: a scene request was made, or a project's entry scene is about to be applied
+#define EVENT_SCENE_LOAD_COMPLETED "ONSCENELOADCOMPLETED"      // FileLoadEventArgs: the scene file is read and applied (EVENT_ONSCENELOAD, from HierarchyManager, came just before)
+#define EVENT_SCENE_LOAD_FAILED "ONSCENELOADFAILED"            // FileLoadEventArgs: the file couldn't be read or applied; the hierarchy is as it was

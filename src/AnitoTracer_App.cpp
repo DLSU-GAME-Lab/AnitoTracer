@@ -27,6 +27,7 @@
 #include "ScriptBuildDriver.hpp"
 #include "ThreadManager.hpp"
 #include "AssetJobLoader.hpp"
+#include "Asset/ProjectSceneLoadManager.hpp"
 
 #include "AppConfig.hpp"
 #include "AppState.hpp"
@@ -125,7 +126,16 @@ bool AnitoTracer_App::Initialize(HINSTANCE hInstance, int nCmdShow)
     // Before anything that might hand work to another thread. This thread becomes the main thread.
     ThreadManager::GetInstance().Initialize();
 
-    // The models' files are read and their textures decoded on the job threads while the window and the device are made.
+    // The project and scene files are read and parsed on the job threads while the window and the device are made;
+    // InitManagers applies them, project first. They go first: they are small, and everything else waits for them.
+    if (!AppConfig::entry_project.empty()) {
+        m_StartupLoads.push_back(ProjectLoader::BeginLoadProject(AppConfig::entry_project));
+    }
+    if (!AppConfig::entry_scene.empty()) {
+        m_StartupLoads.push_back(ProjectLoader::BeginLoadSceneFile(AppConfig::entry_scene));
+    }
+
+    // The models' files are read and their textures decoded on the job threads meanwhile too.
     // The same paths InitManagers loads from, so what is prepared here is what it finds.
     AssetPipeline::PrefetchFolder("Assets");
     if (!AppConfig::entry_project.empty()) {
@@ -305,6 +315,18 @@ void AnitoTracer_App::SubscribeToStandardEvents()
         &AnitoTracer_App::HandleAssetLoadFailed,
         this
     );
+
+    m_OnProjectLoadFailedSub = ScopedSubscription::Create<FileLoadEventArgs>(
+        EVENT_PROJECT_LOAD_FAILED,
+        &AnitoTracer_App::HandleFileLoadFailed,
+        this
+    );
+
+    m_OnSceneLoadFailedSub = ScopedSubscription::Create<FileLoadEventArgs>(
+        EVENT_SCENE_LOAD_FAILED,
+        &AnitoTracer_App::HandleFileLoadFailed,
+        this
+    );
 }
 
 void AnitoTracer_App::InitManagers()
@@ -317,10 +339,11 @@ void AnitoTracer_App::InitManagers()
 
     ScriptRegistry::GetInstance().Initialize();
 
-    if (AppConfig::entry_project.size() > 0)
-        ProjectLoader::LoadProject(AppConfig::entry_project);
-    if (AppConfig::entry_scene.size() > 0)
-        HierarchyManager::GetInstance().LoadScene(AppConfig::entry_scene);
+    // Applied here, where they always were: after the shaders, the assets folder and the scripts are ready
+    for (const std::uint64_t id : m_StartupLoads) {
+        ProjectLoader::WaitForLoad(id);
+    }
+    m_StartupLoads.clear();
 
     ObjectFactory& objFactory = ObjectFactory::GetInstance();
     m_MainCam = objFactory.CreateRootCameraObject("Main Camera");
@@ -375,6 +398,8 @@ void AnitoTracer_App::Update()
 
     // Work and events handed over by other threads
     ThreadManager::GetInstance().PumpMainThread();
+    // Applies a project or scene file that a job thread has finished reading, one a frame
+    ProjectSceneLoadManager::GetInstance().Pump();
 
     const auto projectDirectory = ProjectLoader::GetCurrentProjectDir();
     // Drive the live-script pipeline from the editor update: discover source, build generated C++,
@@ -617,7 +642,7 @@ void AnitoTracer_App::HandleStopPlay(const gbe::EventArgs *args)
     // Reload the scene from disk to discard any changes made during play.
     std::filesystem::path scenePath = ProjectLoader::GetCurrentSceneFile();
     if (!scenePath.empty())
-        HierarchyManager::GetInstance().LoadScene(scenePath);
+        ProjectLoader::LoadSceneFile(scenePath);
     else
         std::cerr << "You're supposed to have a scene before being able to play." << std::endl;
 
@@ -639,6 +664,12 @@ void AnitoTracer_App::HandleAssetLoadFailed(const AssetLoadEventArgs* args)
     std::cerr << "[Assets] Loading '" << args->assetName << "' failed: " << args->error << std::endl;
 }
 
+void AnitoTracer_App::HandleFileLoadFailed(const FileLoadEventArgs* args)
+{
+    std::cerr << "[Loading] " << (args->kind == LoadFileKind::Project ? "Project" : "Scene") << " '" << args->path
+        << "' failed: " << args->error << std::endl;
+}
+
 void AnitoTracer_App::HandleWindowResizeEvent(const WindowResizeArgs* args)
 {
     std::cout << "EVENT_ONWINDOWRESIZE: SwapChain resized to "
@@ -651,6 +682,7 @@ void AnitoTracer_App::Shutdown()
 {
     // Before anything is torn down: queued jobs finish and no other thread is left using the engine.
     // The loader first: what it has prepared but not committed is dropped, not made into GPU objects now.
+    ProjectSceneLoadManager::GetInstance().Shutdown();
     AssetJobLoader::GetInstance().Shutdown();
     ThreadManager::GetInstance().Shutdown();
 

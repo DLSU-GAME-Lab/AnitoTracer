@@ -21,8 +21,9 @@ public:
             return;
         }
 
-        // Route through HierarchyManager::LoadScene so post-load guarantees are applied.
-        HierarchyManager::GetInstance().LoadScene(
+        // Route through HierarchyManager::LoadScene so post-load guarantees are applied. The file is read by
+        // ProjectSceneLoadManager, which also raises the scene loading events.
+        ProjectLoader::LoadSceneFile(
             ProjectLoader::GetAbsolutePath(m_targetScene)
         );
 

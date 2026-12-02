@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AutoSerializer.hpp"
+#include "LoadProgress.hpp"
 #include "TypeRegistry.hpp"
 
 #include <vector>
@@ -58,6 +59,7 @@ namespace gbe {
                 if (type_it == child_data.serialized_variables.end()) continue;
 
                 ISerializable* raw_obj = TypeRegistry::Instantiate(type_it->second, child_data);
+                LoadProgress::Advance(); // one more of the items the load counted (does nothing outside one)
                 if (raw_obj) {
                     raw_obj->Deserialize(child_data);
 
