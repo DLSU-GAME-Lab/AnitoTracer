@@ -33,7 +33,9 @@ namespace Diligent
 
         void DrawTabs();
         void DrawTabContent(Tab& tab);
+        void DrawFindBar(Tab& tab);
         void DrawStatusBar(const Tab& tab) const;
+        void PrintOptimizedCode(const Tab& tab) const;
         void DrawCloseConfirmation();
         void RequestClose(Tab& tab);
         void CloseTab(const Tab* tab);

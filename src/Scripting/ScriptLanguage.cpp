@@ -67,7 +67,7 @@ namespace Diligent::ScriptLanguage
             static const std::vector<std::string> words = {
                 "array", "gameobject", "script", "prefab", "raycasthit", "quat",
                 "Mathf", "Vector3", "Quaternion", "Random", "Time", "Input", "Scene", "Gui", "Debug",
-                "owner", "sin", "cos", "tan", "sqrt", "abs", "min", "max", "log",
+                "owner", "sin", "cos", "tan", "sqrt", "abs", "min", "max", "log", "print",
                 "Start", "Update", "FixedUpdate", "GUI", "CollisionEnter", "field", "method",
                 "valid", "gameObject", "name", "transform", "rigidbody", "collider", "audioSource", "camera",
                 "parent", "root", "childCount", "componentCount", "length", "lengthSq", "normalized",

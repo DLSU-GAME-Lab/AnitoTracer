@@ -220,9 +220,10 @@ represented by C++ RAII in the generated module:
 * exposed fields remain in host storage, while private fields and local values are rebuilt with
   the script instance and released when the scope/module ends.
 
-Array access is bounds-safe. `get()` returns the element type's default value outside the range,
+Array access is bounds-safe and reports misuse. `get()` returns the element type's default value outside the range,
 non-constant out-of-range `a[i]` writes modify a temporary scratch value instead of memory past the
-allocation, and `insert`/`removeAt` ignore invalid indexes. Arrays do not currently support nested
+allocation, and `insert`/`removeAt` ignore invalid indexes. Every such access prints
+`[Script] Runtime error: array <op> index <i> is out of range (count = <n>)` to C++ standard output. Arrays do not currently support nested
 array element types or array literals; `array<T>` fields start empty and are populated with the
 collection methods.
 
@@ -247,6 +248,16 @@ File write times are cached, editor rescans are throttled, generated source is u
 and the last working module remains loaded on errors. These choices favor deterministic recovery
 and native runtime speed over an incremental in-process interpreter.
 
+## Optimizations
+
+`ScriptAnalyzer` optimizes while lowering, before the transpiler sees the C++:
+
+- **Constant folding**: literal arithmetic, comparisons, `!`, unary `-`, `&&`/`||` and constant `?:` are evaluated at compile time. Int overflow, int divide/modulo by zero and non-finite floats are left unfolded.
+- **Dead code elimination**: `if`/`while` with a constant condition keep only the live branch, and statements after `return`/`break`/`continue` are dropped. Dead code is still type-checked, so its errors are reported.
+- **Strength reduction**: `x*2^n` becomes `x << n` (int), `x*2` becomes `x + x` (float, plain names only), `x/2^n` becomes `x * (1/2^n)` (float), and `x+0`, `x-0`, `x*1`, `x/1` become `x`.
+
+The script editor's **Print Optimized Code** button compiles the current tab and prints the resulting C++ to `std::cout`.
+
 ## Scripting API by category
 
 `.ascript` follows a handle-based model: component and object handles expose instance members, while helper APIs such as `Scene`, `Input`, and `Time` are static.
@@ -262,7 +273,7 @@ and native runtime speed over an incremental in-process interpreter.
 | Scene | `Scene.find/findWithScript/instantiate/createEmpty/createPrimitive/none/mainCamera` |
 | Scripts | `script.call/callFloat/callInt/callBool/callVec3/callObject`, `gameobject.sendMessage`; every `fn` with simple parameter types is callable |
 | Input / Time | `Input.getAction/mouseDelta/mousePosition`, `Time.time/deltaTime/fixedDeltaTime` |
-| GUI / Debug | `Gui.worldToScreen/fillRect/drawRect` (inside `on GUI`), `Debug.log` |
+| GUI / Debug | `Gui.worldToScreen/fillRect/drawRect` (inside `on GUI`), `print`, `log`, `Debug.print`, `Debug.log` (write a string, int, float or bool to C++ standard output) |
 | Math | `Mathf`, `Vector3`, `Quaternion` (degrees), `Random`, plus `vec3`/`quat` members |
 | Collections / assets | generic `array<T>` (storable element types): `count`, `add`, `insert`, `removeAt`, `clear`, `get(i)`, `a[i]` (read/write), `contains`, `indexOf`, `prune()` (handle elements); `prefab` and `transform` `@field`s |
 

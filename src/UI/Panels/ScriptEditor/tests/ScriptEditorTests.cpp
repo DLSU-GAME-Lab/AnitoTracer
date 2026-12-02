@@ -1,6 +1,7 @@
 #include "../EditorCommands.hpp"
 #include "../EditorKeyBindings.hpp"
 #include "../LineLayout.hpp"
+#include "../TextSearch.hpp"
 #include "../../FileOpeners/ScriptFileOpener.hpp"
 #include "ScriptLanguage.hpp"
 
@@ -190,6 +191,20 @@ namespace
         Check(!annotation.words.empty() && annotation.words.front() == "field",
               "annotation completion is incorrect");
     }
+
+    void TestFind()
+    {
+        TextBuffer buffer;
+        buffer.SetText("Foo bar foo\nbaz FOO");
+        Check(TextSearch::FindInLine("Foo bar foo", "foo").size() == 2, "find is not case-insensitive");
+        Check(TextSearch::CountMatches(buffer, "foo") == 3, "find count is incorrect");
+        const auto next = TextSearch::Find(buffer, "foo", { 0, 1 }, true);
+        Check(next && next->begin == TextPosition{ 0, 8 }, "find next is incorrect");
+        const auto wrapped = TextSearch::Find(buffer, "foo", { 1, 5 }, true);
+        Check(wrapped && wrapped->begin == TextPosition{ 0, 0 }, "find does not wrap");
+        const auto previous = TextSearch::Find(buffer, "foo", { 0, 8 }, false);
+        Check(previous && previous->begin == TextPosition{ 0, 0 }, "find previous is incorrect");
+    }
 }
 
 int main()
@@ -202,6 +217,7 @@ int main()
         TestOpener(path);
         TestLayout();
         TestLanguageServices();
+        TestFind();
         std::filesystem::remove(path);
         return 0;
     }

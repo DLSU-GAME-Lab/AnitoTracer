@@ -2,6 +2,7 @@
 
 #include "CaretNavigator.hpp"
 #include "LineLayout.hpp"
+#include "TextSearch.hpp"
 #include "Utf8.hpp"
 
 #include "imgui_internal.h"
@@ -181,6 +182,7 @@ namespace Diligent::ScriptEditor
 
             const ImU32 selectionColor = ImGui::GetColorU32(ImGuiCol_TextSelectedBg);
             const ImU32 currentLineColor = IM_COL32(255, 255, 255, 14);
+            const ImU32 findColor = IM_COL32(255, 170, 0, 110);
             const float textLeft = metrics.origin.x + metrics.gutterWidth;
             const bool caretVisible = focused &&
                 std::fmod(static_cast<float>(ImGui::GetTime() - state.lastInteractionTime), kCaretBlinkPeriod) < kCaretBlinkPeriod * 0.5f;
@@ -193,6 +195,16 @@ namespace Diligent::ScriptEditor
 
                 if (!selection.HasSelection() && line == selection.caret.line)
                     drawList.AddRectFilled({ textLeft, y }, { metrics.origin.x + contentWidth, y + metrics.lineHeight }, currentLineColor);
+
+                if (state.findOpen)
+                {
+                    for (int column : TextSearch::FindInLine(text, state.findQuery))
+                    {
+                        const float x0 = layout.ColumnToX(column);
+                        const float x1 = layout.ColumnToX(column + static_cast<int>(state.findQuery.size()));
+                        drawList.AddRectFilled({ textLeft + x0, y }, { textLeft + x1, y + metrics.lineHeight }, findColor);
+                    }
+                }
 
                 if (selection.HasSelection() && line >= range.begin.line && line <= range.end.line)
                 {
@@ -373,7 +385,7 @@ namespace Diligent::ScriptEditor
 
         // Input first so this frame already renders its result.
         bool acceptedCompletion = false;
-        if (focused)
+        if (focused && !state.findFieldActive)
         {
             ClaimTextInput();
             if (!document.GetSelection().HasSelection() && state.completion.Selected() &&
