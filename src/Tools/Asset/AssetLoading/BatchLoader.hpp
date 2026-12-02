@@ -34,6 +34,9 @@ namespace gbe {
             MetaNamingStrategy namingStrategy = MetaNamingStrategy::AppendToFilename;
 
             std::function<void(const fs::path& sourcePath, const fs::path& metaPath)> loader;
+
+            // Optional. Starts the slow part of loading a file in the background, so the loader finds it done
+            std::function<void(const fs::path& sourcePath)> prefetch;
         };
 
         template <typename TMeta>
@@ -43,7 +46,9 @@ namespace gbe {
             const std::string& metaSuffix,
             std::function<TMeta*(const fs::path& sourcePath)> loader = nullptr,
             bool isDeferred = false,
-            MetaNamingStrategy namingStrategy = MetaNamingStrategy::AppendToFilename)
+            MetaNamingStrategy namingStrategy = MetaNamingStrategy::AppendToFilename,
+            // Called for every matching file before any is loaded, and again by PrefetchDirectory. Must be harmless to repeat.
+            std::function<void(const fs::path& sourcePath)> prefetch = nullptr)
         {
             static_assert(std::is_base_of_v<IAsset, TMeta>, "TMeta template argument must derive from gbe::IAsset");
 
@@ -53,6 +58,7 @@ namespace gbe {
             config.metaSuffix = metaSuffix;
             config.isDeferred = isDeferred;
             config.namingStrategy = namingStrategy;
+            config.prefetch = std::move(prefetch);
 
             config.loader = [loader](const fs::path& sourcePath, const fs::path& metaPath) {
                 if (!loader) {
@@ -105,11 +111,19 @@ namespace gbe {
             GetInstance().m_categories.push_back(config);
         }
 
+        // Lets the categories that can prefetch start on every matching file in the directory, without loading anything.
+        // LoadAssetsFromDirectory does this itself first; calling it earlier gives the background work a head start.
+        static void PrefetchDirectory(const fs::path& directory) {
+            if (!fs::exists(directory) || !fs::is_directory(directory)) return;
+            PrefetchFiles(GetAllFilepaths(directory));
+        }
+
         // Phase 3: Load registered assets
         static void LoadAssetsFromDirectory(const fs::path& directory, std::function<bool()> isAsyncPending = nullptr) {
             if (!fs::exists(directory) || !fs::is_directory(directory)) return;
 
             auto filepaths = GetAllFilepaths(directory);
+            PrefetchFiles(filepaths);
             std::vector<std::pair<CategoryConfig, fs::path>> deferredLoads;
 
             for (const auto& filepath : filepaths) {
@@ -184,6 +198,18 @@ namespace gbe {
                 }
             }
             return filepaths;
+        }
+
+        static void PrefetchFiles(const std::vector<fs::path>& filepaths) {
+            for (const auto& filepath : filepaths) {
+                const std::string ext = filepath.extension().string();
+                for (const auto& cat : GetInstance().m_categories) {
+                    if (!cat.prefetch) continue;
+                    const bool matchesExt = std::any_of(cat.sourceExtensions.begin(), cat.sourceExtensions.end(),
+                        [&ext](const std::string& validExt) { return EqualIgnoreCase(ext, validExt); });
+                    if (matchesExt) cat.prefetch(filepath);
+                }
+            }
         }
 
         static fs::path BuildMetaPath(const fs::path& sourcePath, const CategoryConfig& cat) {

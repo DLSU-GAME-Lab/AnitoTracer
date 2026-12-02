@@ -80,6 +80,7 @@ private:
     void HandleStopPlay(const gbe::EventArgs* args);
     void HandleThreadFailed(const ThreadEventArgs* args);
     void HandleJobFailed(const JobEventArgs* args);
+    void HandleAssetLoadFailed(const AssetLoadEventArgs* args);
 
 private:
     Diligent::RefCntAutoPtr<Diligent::IRenderDevice>  m_pDevice;
@@ -103,6 +104,7 @@ private:
     ScopedSubscription m_OnStopPlaySub;
     ScopedSubscription m_OnThreadFailedSub;
     ScopedSubscription m_OnJobFailedSub;
+    ScopedSubscription m_OnAssetLoadFailedSub;
 
     gbe::ScopedSubscription m_OnWindowResizeSub;
     void HandleWindowResizeEvent(const WindowResizeArgs* args);

@@ -41,6 +41,8 @@ public:
     bool IsInitialized() const { return m_Initialized; }
     bool IsMainThread() const { return std::this_thread::get_id() == m_MainThreadId; }
     std::size_t GetJobThreadCount() const { return m_JobThreads.size(); }
+    // True while this thread is running a job (also a job that was run on its caller)
+    static bool IsInsideJob();
 
     // ---- Jobs (callable from any thread) ----
 

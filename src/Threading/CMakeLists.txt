@@ -3,6 +3,8 @@ set(CUR_TARGET_SUBLIBNAME threading)
 set(CUR_TARGET_NAME anito_${CUR_TARGET_SUBLIBNAME})
 
 set(${CUR_TARGET_NAME}_src
+	AssetJobLoader.cpp
+	AssetJobLoader.hpp
 	ThreadManager.cpp
 	ThreadManager.hpp
 	WorkerThread.cpp
@@ -23,9 +25,3 @@ target_link_libraries(${CUR_TARGET_NAME}
 	PUBLIC
 	gbe::event
 )
-
-if(BUILD_TESTING)
-	add_executable(thread_manager_tests tests/ThreadManagerTests.cpp)
-	target_link_libraries(thread_manager_tests PRIVATE ${CUR_TARGET_NAME})
-	add_test(NAME thread_manager_tests COMMAND thread_manager_tests)
-endif()

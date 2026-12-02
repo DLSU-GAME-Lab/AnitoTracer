@@ -26,6 +26,7 @@
 #include "ScriptModule.hpp"
 #include "ScriptBuildDriver.hpp"
 #include "ThreadManager.hpp"
+#include "AssetJobLoader.hpp"
 
 #include "AppConfig.hpp"
 #include "AppState.hpp"
@@ -123,6 +124,13 @@ bool AnitoTracer_App::Initialize(HINSTANCE hInstance, int nCmdShow)
 
     // Before anything that might hand work to another thread. This thread becomes the main thread.
     ThreadManager::GetInstance().Initialize();
+
+    // The models' files are read and their textures decoded on the job threads while the window and the device are made.
+    // The same paths InitManagers loads from, so what is prepared here is what it finds.
+    AssetPipeline::PrefetchFolder("Assets");
+    if (!AppConfig::entry_project.empty()) {
+        AssetPipeline::PrefetchFolder(std::filesystem::absolute(AppConfig::entry_project).lexically_normal().parent_path());
+    }
 
     if (!InitWindow(hInstance, nCmdShow)) return false;
     if (!InitEngine()) return false;
@@ -289,6 +297,12 @@ void AnitoTracer_App::SubscribeToStandardEvents()
     m_OnJobFailedSub = ScopedSubscription::Create<JobEventArgs>(
         EVENT_JOB_FAILED,
         &AnitoTracer_App::HandleJobFailed,
+        this
+    );
+
+    m_OnAssetLoadFailedSub = ScopedSubscription::Create<AssetLoadEventArgs>(
+        EVENT_ASSET_LOAD_FAILED,
+        &AnitoTracer_App::HandleAssetLoadFailed,
         this
     );
 }
@@ -620,6 +634,11 @@ void AnitoTracer_App::HandleJobFailed(const JobEventArgs* args)
     std::cerr << "[Threading] Job '" << args->jobName << "' failed on " << args->threadName << ": " << args->error << std::endl;
 }
 
+void AnitoTracer_App::HandleAssetLoadFailed(const AssetLoadEventArgs* args)
+{
+    std::cerr << "[Assets] Loading '" << args->assetName << "' failed: " << args->error << std::endl;
+}
+
 void AnitoTracer_App::HandleWindowResizeEvent(const WindowResizeArgs* args)
 {
     std::cout << "EVENT_ONWINDOWRESIZE: SwapChain resized to "
@@ -630,7 +649,9 @@ void AnitoTracer_App::HandleWindowResizeEvent(const WindowResizeArgs* args)
 
 void AnitoTracer_App::Shutdown()
 {
-    // Before anything is torn down: queued jobs finish and no other thread is left using the engine
+    // Before anything is torn down: queued jobs finish and no other thread is left using the engine.
+    // The loader first: what it has prepared but not committed is dropped, not made into GPU objects now.
+    AssetJobLoader::GetInstance().Shutdown();
     ThreadManager::GetInstance().Shutdown();
 
 	HierarchyManager::GetInstance().Clear();

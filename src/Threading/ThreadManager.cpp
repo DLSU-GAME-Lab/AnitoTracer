@@ -37,6 +37,11 @@ ThreadManager& ThreadManager::GetInstance()
     return instance;
 }
 
+bool ThreadManager::IsInsideJob()
+{
+    return t_InJob;
+}
+
 ThreadManager::ThreadManager() = default;
 
 ThreadManager::~ThreadManager()

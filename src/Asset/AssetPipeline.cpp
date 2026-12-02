@@ -25,7 +25,10 @@ AssetPipeline::AssetPipeline() {
             return ModelManager::GetInstance().LoadModel(src.string()); //Connect asset system to asset loader
         },
         false,
-        gbe::BatchLoader::MetaNamingStrategy::AppendToFilename
+        gbe::BatchLoader::MetaNamingStrategy::AppendToFilename,
+        [](const fs::path& src) {
+            ModelManager::GetInstance().PrefetchModel(src.string()); // the file read and its textures decoded on job threads
+        }
     );
 
     gbe::BatchLoader::RegisterCategory<IAudioClip>(
@@ -46,6 +49,13 @@ void AssetPipeline::IncludeFolder(std::filesystem::path folderpath)
     folderpath = std::filesystem::absolute(folderpath).lexically_normal();
     gbe::AssetDatabase::RegisterDirectory(folderpath);
     gbe::BatchLoader::ReloadDirectory(folderpath);
+}
+
+void AssetPipeline::PrefetchFolder(std::filesystem::path folderpath)
+{
+    GetInstance();
+    folderpath = std::filesystem::absolute(folderpath).lexically_normal();
+    gbe::BatchLoader::PrefetchDirectory(folderpath);
 }
 
 void AssetPipeline::IncludeProjectFolder(std::filesystem::path folderpath)

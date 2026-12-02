@@ -22,3 +22,8 @@
 #define EVENT_JOB_COMPLETED "ONJOBCOMPLETED"     // JobEventArgs
 #define EVENT_JOB_FAILED "ONJOBFAILED"           // JobEventArgs: the job threw
 #define EVENT_JOBS_IDLE "ONJOBSIDLE"             // JobsIdleArgs: the last queued job has finished
+
+// Asset loading. Raised by AssetJobLoader and delivered on the main thread like the threading events.
+// Argument types are in Args/AssetLoadEventArgs.hpp
+#define EVENT_ASSET_LOAD_FAILED "ONASSETLOADFAILED"  // AssetLoadEventArgs: preparing or committing an asset threw
+#define EVENT_ASSET_LOADS_IDLE "ONASSETLOADSIDLE"    // AssetLoadsIdleArgs: every asset handed to the loader is committed

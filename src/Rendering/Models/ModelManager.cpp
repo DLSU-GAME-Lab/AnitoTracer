@@ -47,28 +47,89 @@ namespace {
     }
 }
 
+namespace {
+    std::string TextureKey(const std::string& name, bool isSRGB) {
+        return name + (isSRGB ? "|srgb" : "|linear");
+    }
+
+    // A bump file read as a height map (OBJ's map_bump): the same file makes another normal map for another "-bm"
+    std::string BumpKey(const std::string& path, float bumpScale) {
+        return path + "|height|" + std::to_string(bumpScale);
+    }
+
+    // Does the picture have gaps? A few stray see-through texels (an antialiased edge) don't count; a fence's or
+    // a leaf card's surroundings do. Only the top mip is looked at. Only plain 8-bit RGBA can be read this way: the
+    // loader forced RGBA8 on PNG, JPEG and the like, but a DDS keeps its own format (compressed, one channel, ...),
+    // and reading that as RGBA8 runs off the end of its data. The CrossHatch noise textures are such DDS files.
+    bool HasSeeThroughTexels(ITextureLoader* pLoader) {
+        const TextureDesc& desc = pLoader->GetTextureDesc();
+        const TextureSubResData& top = pLoader->GetSubresourceData(0, 0);
+        const bool isRGBA8 = desc.Format == TEX_FORMAT_RGBA8_UNORM || desc.Format == TEX_FORMAT_RGBA8_UNORM_SRGB;
+        if (!top.pData || !isRGBA8 || desc.Type != RESOURCE_DIM_TEX_2D || top.Stride < static_cast<Uint64>(desc.Width) * 4) {
+            return false;
+        }
+
+        const Uint8* rows = static_cast<const Uint8*>(top.pData);
+        Uint64 clear = 0;
+        for (Uint32 y = 0; y < desc.Height; ++y) {
+            const Uint8* row = rows + static_cast<Uint64>(y) * top.Stride;
+            for (Uint32 x = 0; x < desc.Width; ++x) {
+                if (row[x * 4 + 3] < 128) ++clear;
+            }
+        }
+        return clear * 500 > static_cast<Uint64>(desc.Width) * desc.Height;
+    }
+}
+
+ITextureView* ModelManager::FindTexture(const std::string& cacheKey) const {
+    const auto it = m_TextureCache.find(cacheKey);
+    return it != m_TextureCache.end() ? it->second.RawPtr() : nullptr;
+}
+
+ModelManager::DecodedTexture ModelManager::DecodeTextureFile(const std::string& filepath, bool isSRGB) {
+    DecodedTexture decoded;
+    decoded.cacheKey = TextureKey(filepath, isSRGB);
+    decoded.label = filepath;
+
+    const std::string fullPath = std::filesystem::path(filepath).string();
+    CreateTextureLoaderFromFile(fullPath.c_str(), IMAGE_FILE_FORMAT_UNKNOWN, MakeTextureLoadInfo(isSRGB), &decoded.loader);
+    if (decoded.loader) decoded.hasCutout = HasSeeThroughTexels(decoded.loader);
+    return decoded;
+}
+
+ModelManager::DecodedTexture ModelManager::DecodeTextureMemory(const void* data, size_t size, const std::string& name, bool isSRGB) {
+    DecodedTexture decoded;
+    decoded.cacheKey = TextureKey(name, isSRGB);
+    decoded.label = name;
+
+    CreateTextureLoaderFromMemory(data, size, /*MakeCopy*/ true, MakeTextureLoadInfo(isSRGB), &decoded.loader);
+    if (decoded.loader) decoded.hasCutout = HasSeeThroughTexels(decoded.loader);
+    return decoded;
+}
+
 ITextureView* ModelManager::LoadTexture(const std::string& filepath, bool isSRGB) {
     // Check cache first (cache key includes sRGB-ness to avoid returning a
     // texture loaded with the wrong gamma interpretation)
-    std::string cacheKey = filepath + (isSRGB ? "|srgb" : "|linear");
-    auto it = m_TextureCache.find(cacheKey);
-    if (it != m_TextureCache.end()) {
-        return it->second;
+    const std::string cacheKey = TextureKey(filepath, isSRGB);
+    if (ITextureView* cached = FindTexture(cacheKey)) {
+        return cached;
     }
 
-    std::filesystem::path modelFilePath(filepath);
-    std::string fullPath = modelFilePath.string();
+    // A prefetched model has had it decoded on a job thread, or is doing so now: take that instead of decoding it again
+    if (WaitForTexture(cacheKey)) {
+        return FindTexture(cacheKey);
+    }
 
-    RefCntAutoPtr<ITextureLoader> pLoader;
-    CreateTextureLoaderFromFile(fullPath.c_str(), IMAGE_FILE_FORMAT_UNKNOWN, MakeTextureLoadInfo(isSRGB), &pLoader);
-    return FinishTexture(pLoader, std::move(cacheKey), fullPath);
+    return CommitTexture(DecodeTextureFile(filepath, isSRGB), cacheKey);
 }
 
 ITextureView* ModelManager::LoadEmbeddedTexture(const aiTexture* pEmbedded, const std::string& name, bool isSRGB) {
-    std::string cacheKey = name + (isSRGB ? "|srgb" : "|linear");
-    auto it = m_TextureCache.find(cacheKey);
-    if (it != m_TextureCache.end()) {
-        return it->second;
+    const std::string cacheKey = TextureKey(name, isSRGB);
+    if (ITextureView* cached = FindTexture(cacheKey)) {
+        return cached;
+    }
+    if (WaitForTexture(cacheKey)) {
+        return FindTexture(cacheKey);
     }
 
     if (!pEmbedded || !pEmbedded->pcData) {
@@ -81,50 +142,76 @@ ITextureView* ModelManager::LoadEmbeddedTexture(const aiTexture* pEmbedded, cons
         return nullptr;
     }
 
-    RefCntAutoPtr<ITextureLoader> pLoader;
-    CreateTextureLoaderFromMemory(static_cast<const void*>(pEmbedded->pcData), pEmbedded->mWidth, /*MakeCopy*/ true,
-        MakeTextureLoadInfo(isSRGB), &pLoader);
-    return FinishTexture(pLoader, std::move(cacheKey), name);
+    return CommitTexture(DecodeTextureMemory(pEmbedded->pcData, pEmbedded->mWidth, name, isSRGB), cacheKey);
 }
 
-ITextureView* ModelManager::FinishTexture(ITextureLoader* pLoader, std::string cacheKey, const std::string& label) {
+ITextureView* ModelManager::CommitTexture(DecodedTexture&& decoded, const std::string& requestKey) {
+    // The same image may have been made already (by a request that ran before this one, or under another key)
+    if (ITextureView* existing = FindTexture(decoded.cacheKey)) {
+        if (requestKey != decoded.cacheKey) m_TextureCache.emplace(requestKey, existing);
+        return existing;
+    }
+
     RefCntAutoPtr<ITexture> pTexture;
-    if (pLoader) {
-        pLoader->CreateTexture(m_pDevice, &pTexture);
-    }
-
-    if (!pTexture) {
-        std::cerr << "Failed to load texture: " << label << std::endl;
-        return nullptr;
-    }
-
-    RefCntAutoPtr<ITextureView> pSRV(pTexture->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE));
-
-    // Does the picture have gaps? A few stray see-through texels (an antialiased edge) don't count; a fence's or
-    // a leaf card's surroundings do. Only the top mip is looked at. Only plain 8-bit RGBA can be read this way: the
-    // loader forced RGBA8 on PNG, JPEG and the like, but a DDS keeps its own format (compressed, one channel, ...),
-    // and reading that as RGBA8 runs off the end of its data. The CrossHatch noise textures are such DDS files.
-    {
-        const TextureDesc& desc = pLoader->GetTextureDesc();
-        const TextureSubResData& top = pLoader->GetSubresourceData(0, 0);
-        const bool isRGBA8 = desc.Format == TEX_FORMAT_RGBA8_UNORM || desc.Format == TEX_FORMAT_RGBA8_UNORM_SRGB;
-        if (top.pData && isRGBA8 && desc.Type == RESOURCE_DIM_TEX_2D && top.Stride >= static_cast<Uint64>(desc.Width) * 4) {
-            const Uint8* rows = static_cast<const Uint8*>(top.pData);
-            Uint64 clear = 0;
-            for (Uint32 y = 0; y < desc.Height; ++y) {
-                const Uint8* row = rows + static_cast<Uint64>(y) * top.Stride;
-                for (Uint32 x = 0; x < desc.Width; ++x) {
-                    if (row[x * 4 + 3] < 128) ++clear;
-                }
-            }
-            if (clear * 500 > static_cast<Uint64>(desc.Width) * desc.Height) m_CutoutTextures.insert(pSRV.RawPtr());
+    if (m_pDevice) {
+        if (decoded.loader) {
+            decoded.loader->CreateTexture(m_pDevice, &pTexture);
+        }
+        else if (!decoded.levels.empty()) {
+            pTexture = CreateTextureFromLevels(decoded);
         }
     }
 
-    // Optimized cache insertion using emplace and moving the key string
-    m_TextureCache.emplace(std::move(cacheKey), pSRV);
+    if (!pTexture) {
+        std::cerr << (decoded.levels.empty() ? "Failed to load texture: " : "Failed to make a normal map from: ") << decoded.label << std::endl;
+        return nullptr;
+    }
+    if (!decoded.levels.empty()) {
+        std::cout << "[Info] Height map turned into a normal map: " << decoded.label << std::endl;
+    }
 
+    RefCntAutoPtr<ITextureView> pSRV(pTexture->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE));
+    if (decoded.hasCutout) m_CutoutTextures.insert(pSRV.RawPtr());
+
+    m_TextureCache.emplace(decoded.cacheKey, pSRV);
+    if (requestKey != decoded.cacheKey) m_TextureCache.emplace(requestKey, pSRV);
+
+    // Made: no prefetching job needs to ask for it any more
+    {
+        std::lock_guard lock(m_TextureRequestMutex);
+        m_TextureRequests.try_emplace(requestKey);
+        m_TextureRequests.try_emplace(decoded.cacheKey);
+    }
     return pSRV;
+}
+
+void ModelManager::RequestTexture(const std::string& cacheKey, const std::string& label, std::function<DecodedTexture()> decode) {
+    std::lock_guard lock(m_TextureRequestMutex);
+    if (m_TextureRequests.count(cacheKey) != 0) return;
+
+    // The decoding runs on a job thread; the texture is made on the main thread, while it waits for something or
+    // once per frame (AssetJobLoader)
+    m_TextureRequests.emplace(cacheKey, AssetJobLoader::GetInstance().Load("texture " + label, std::move(decode),
+        [this, cacheKey](DecodedTexture&& decoded) { CommitTexture(std::move(decoded), cacheKey); }));
+}
+
+bool ModelManager::IsTextureKnown(const std::string& cacheKey) {
+    std::lock_guard lock(m_TextureRequestMutex);
+    return m_TextureRequests.count(cacheKey) != 0;
+}
+
+bool ModelManager::WaitForTexture(const std::string& cacheKey) {
+    AssetJobLoader::Ticket<DecodedTexture> ticket;
+    {
+        std::lock_guard lock(m_TextureRequestMutex);
+        const auto it = m_TextureRequests.find(cacheKey);
+        if (it == m_TextureRequests.end()) return false;
+        ticket = it->second;
+    }
+
+    // An empty ticket marks a texture that was made right away: there is nothing to wait for
+    if (ticket.IsValid()) ticket.Wait();
+    return true;
 }
 
 namespace {
@@ -186,26 +273,37 @@ ITextureView* ModelManager::LoadBumpTexture(const aiScene* pScene, const std::st
     material->Get(AI_MATKEY_BUMPSCALING, bumpScale);
 
     const std::string path = modelDir + texPath.C_Str();
-    const std::string heightKey = path + "|height|" + std::to_string(bumpScale);
-    if (const auto it = m_TextureCache.find(heightKey); it != m_TextureCache.end()) {
-        return it->second;
+    const std::string heightKey = BumpKey(path, bumpScale);
+    if (ITextureView* cached = FindTexture(heightKey)) {
+        return cached;
     }
+    if (WaitForTexture(heightKey)) {
+        return FindTexture(heightKey);
+    }
+
+    return CommitTexture(DecodeBumpFile(path, bumpScale), heightKey);
+}
+
+ModelManager::DecodedTexture ModelManager::DecodeBumpFile(const std::string& path, float bumpScale) {
+    DecodedTexture decoded;
+    decoded.label = path;
 
     RefCntAutoPtr<ITextureLoader> pLoader;
     CreateTextureLoaderFromFile(path.c_str(), IMAGE_FILE_FORMAT_UNKNOWN, MakeTextureLoadInfo(false), &pLoader);
     if (pLoader && IsHeightMap(pLoader)) {
-        return CreateNormalMapFromHeight(pLoader, bumpScale, heightKey, path);
+        decoded.cacheKey = BumpKey(path, bumpScale);
+        BuildNormalMapLevels(pLoader, bumpScale, decoded);
+        return decoded;
     }
 
     // A normal map after all: the same texture LoadTexture(path, false) gives
-    const std::string linearKey = path + "|linear";
-    if (const auto it = m_TextureCache.find(linearKey); it != m_TextureCache.end()) {
-        return it->second;
-    }
-    return FinishTexture(pLoader, linearKey, path);
+    decoded.cacheKey = TextureKey(path, false);
+    decoded.loader = pLoader;
+    if (pLoader) decoded.hasCutout = HasSeeThroughTexels(pLoader);
+    return decoded;
 }
 
-ITextureView* ModelManager::CreateNormalMapFromHeight(ITextureLoader* pHeight, float bumpScale, std::string cacheKey, const std::string& label) {
+void ModelManager::BuildNormalMapLevels(ITextureLoader* pHeight, float bumpScale, DecodedTexture& decoded) {
     const TextureDesc& source = pHeight->GetTextureDesc();
     const TextureSubResData& top = pHeight->GetSubresourceData(0, 0);
     const int width = static_cast<int>(source.Width);
@@ -223,7 +321,8 @@ ITextureView* ModelManager::CreateNormalMapFromHeight(ITextureLoader* pHeight, f
     // times the material's bump multiplier, which gives slopes in the range hand-made normal maps have.
     const float strength = std::max(width, height) / 256.0f * bumpScale;
 
-    std::vector<std::vector<Uint8>> levels(1, std::vector<Uint8>(static_cast<size_t>(width) * height * 4));
+    std::vector<std::vector<Uint8>>& levels = decoded.levels;
+    levels.assign(1, std::vector<Uint8>(static_cast<size_t>(width) * height * 4));
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x) {
             // Sobel: how much the surface rises per texel to the right and down the image
@@ -261,33 +360,30 @@ ITextureView* ModelManager::CreateNormalMapFromHeight(ITextureLoader* pHeight, f
         h = nextH;
     }
 
+    decoded.width = source.Width;
+    decoded.height = source.Height;
+}
+
+RefCntAutoPtr<ITexture> ModelManager::CreateTextureFromLevels(const DecodedTexture& decoded) {
     std::vector<TextureSubResData> subresources;
-    for (size_t level = 0; level < levels.size(); ++level) {
-        subresources.push_back({ levels[level].data(), static_cast<Uint64>(std::max(width >> level, 1)) * 4 });
+    for (size_t level = 0; level < decoded.levels.size(); ++level) {
+        subresources.push_back({ decoded.levels[level].data(), static_cast<Uint64>(std::max(decoded.width >> level, 1u)) * 4 });
     }
 
     TextureDesc desc{};
     desc.Name = "Normal map from a height map";
     desc.Type = RESOURCE_DIM_TEX_2D;
-    desc.Width = source.Width;
-    desc.Height = source.Height;
+    desc.Width = decoded.width;
+    desc.Height = decoded.height;
     desc.Format = Diligent::TEX_FORMAT_RGBA8_UNORM;
-    desc.MipLevels = static_cast<Uint32>(levels.size());
+    desc.MipLevels = static_cast<Uint32>(decoded.levels.size());
     desc.Usage = USAGE_IMMUTABLE;
     desc.BindFlags = BIND_SHADER_RESOURCE;
     TextureData data(subresources.data(), static_cast<Uint32>(subresources.size()));
 
     RefCntAutoPtr<ITexture> pTexture;
     m_pDevice->CreateTexture(desc, &data, &pTexture);
-    if (!pTexture) {
-        std::cerr << "Failed to make a normal map from: " << label << std::endl;
-        return nullptr;
-    }
-    std::cout << "[Info] Height map turned into a normal map: " << label << std::endl;
-
-    RefCntAutoPtr<ITextureView> pSRV(pTexture->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE));
-    m_TextureCache.emplace(std::move(cacheKey), pSRV);
-    return pSRV;
+    return pTexture;
 }
 
 bool ModelManager::HasCutoutAlpha(ITextureView* pTexture) const {
@@ -365,6 +461,183 @@ ITextureView* ModelManager::LoadMaterialTexture(const aiScene* pScene, const std
     return nullptr;
 }
 
+std::span<const ModelManager::TextureSlot> ModelManager::SlotTypes(MaterialSlot slot) {
+    // The kinds of texture a material may give for each use, best first: the first one the material has is used.
+    // glTF packs roughness (green) and metallic (blue) into one image, which has a slot of its own.
+    static constexpr TextureSlot baseColor[] = { { aiTextureType_BASE_COLOR, true }, { aiTextureType_DIFFUSE, true } };
+    static constexpr TextureSlot metallicRoughness[] = {
+        { aiTextureType_GLTF_METALLIC_ROUGHNESS, false }, { aiTextureType_METALNESS, false }, { aiTextureType_DIFFUSE_ROUGHNESS, false } };
+    static constexpr TextureSlot normal[] = { { aiTextureType_NORMALS, false } };
+    static constexpr TextureSlot occlusion[] = { { aiTextureType_AMBIENT_OCCLUSION, false }, { aiTextureType_LIGHTMAP, false } };
+    static constexpr TextureSlot emissive[] = { { aiTextureType_EMISSIVE, true } };
+
+    switch (slot) {
+    case MaterialSlot::BaseColor: return baseColor;
+    case MaterialSlot::MetallicRoughness: return metallicRoughness;
+    case MaterialSlot::Normal: return normal;
+    case MaterialSlot::Occlusion: return occlusion;
+    case MaterialSlot::Emissive: return emissive;
+    }
+    return {};
+}
+
+ITextureView* ModelManager::LoadSlotTexture(const aiScene* pScene, const std::string& modelPath, aiMaterial* material,
+    const std::string& modelDir, bool& outHasProperty, MaterialSlot slot) {
+    for (const TextureSlot& candidate : SlotTypes(slot)) {
+        if (ITextureView* pTexture = LoadMaterialTexture(pScene, modelPath, material, candidate.type, modelDir, outHasProperty, candidate.srgb)) {
+            return pTexture;
+        }
+    }
+    return nullptr;
+}
+
+bool ModelManager::RequestTextureOfType(const aiScene* pScene, const std::string& modelPath, aiMaterial* material, aiTextureType type,
+    const std::string& modelDir, bool isSRGB) {
+    aiString texPath;
+    if (material->GetTextureCount(type) == 0 || material->GetTexture(type, 0, &texPath) != AI_SUCCESS || texPath.length == 0) {
+        return false;
+    }
+
+    if (const aiTexture* pEmbedded = pScene->GetEmbeddedTexture(texPath.C_Str())) {
+        // LoadEmbeddedTexture reports the ones it can't read
+        if (!pEmbedded->pcData || pEmbedded->mHeight != 0) return true;
+
+        const std::string name = modelPath + "|" + texPath.C_Str();
+        const std::string key = TextureKey(name, isSRGB);
+        if (IsTextureKnown(key)) return true;
+
+        // The job reads this after the scene may be gone
+        auto bytes = std::make_shared<std::vector<Uint8>>(
+            reinterpret_cast<const Uint8*>(pEmbedded->pcData), reinterpret_cast<const Uint8*>(pEmbedded->pcData) + pEmbedded->mWidth);
+        RequestTexture(key, name, [bytes, name, isSRGB] { return DecodeTextureMemory(bytes->data(), bytes->size(), name, isSRGB); });
+        return true;
+    }
+
+    const std::string path = modelDir + texPath.C_Str();
+    RequestTexture(TextureKey(path, isSRGB), path, [path, isSRGB] { return DecodeTextureFile(path, isSRGB); });
+    return true;
+}
+
+void ModelManager::RequestBumpTexture(const aiScene* pScene, const std::string& modelPath, aiMaterial* material, const std::string& modelDir) {
+    aiString texPath;
+    if (material->GetTextureCount(aiTextureType_HEIGHT) == 0 ||
+        material->GetTexture(aiTextureType_HEIGHT, 0, &texPath) != AI_SUCCESS || texPath.length == 0) {
+        return;
+    }
+    if (pScene->GetEmbeddedTexture(texPath.C_Str())) {
+        RequestTextureOfType(pScene, modelPath, material, aiTextureType_HEIGHT, modelDir, false);
+        return;
+    }
+
+    float bumpScale = 1.0f; // OBJ's "-bm"
+    material->Get(AI_MATKEY_BUMPSCALING, bumpScale);
+    const std::string path = modelDir + texPath.C_Str();
+    RequestTexture(BumpKey(path, bumpScale), path, [path, bumpScale] { return DecodeBumpFile(path, bumpScale); });
+}
+
+void ModelManager::RequestMaterialTextures(const aiScene* pScene, const std::string& modelPath, const std::string& modelDir) {
+    // The same textures ProcessMaterials will ask for, in the same order. One that is missed here is simply decoded
+    // by ProcessMaterials itself, as before; one asked for here and never used only costs memory.
+    constexpr MaterialSlot slots[] = { MaterialSlot::BaseColor, MaterialSlot::MetallicRoughness, MaterialSlot::Normal,
+        MaterialSlot::Occlusion, MaterialSlot::Emissive };
+
+    for (unsigned int i = 0; i < pScene->mNumMaterials; ++i) {
+        aiMaterial* material = pScene->mMaterials[i];
+        bool hasNormalMap = false;
+        for (const MaterialSlot slot : slots) {
+            bool found = false;
+            for (const TextureSlot& candidate : SlotTypes(slot)) {
+                if (RequestTextureOfType(pScene, modelPath, material, candidate.type, modelDir, candidate.srgb)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (slot == MaterialSlot::Normal) hasNormalMap = found;
+        }
+        if (!hasNormalMap) RequestBumpTexture(pScene, modelPath, material, modelDir);
+    }
+}
+
+ModelManager::PreparedModel ModelManager::PrepareModel(const std::string& filepath, bool requestTextures) {
+    PreparedModel prepared;
+    const std::filesystem::path modelFilePath(filepath);
+    prepared.fullPath = modelFilePath.string();
+
+    prepared.importer = std::make_unique<Assimp::Importer>();
+    // Optimize for Vulkan/Modern APIs: Triangulate, Gen Normals, Flip UVs (Diligent uses Top-Left UVs)
+    unsigned int importFlags = aiProcess_Triangulate | aiProcess_GenSmoothNormals | aiProcess_CalcTangentSpace |
+        aiProcess_MakeLeftHanded | aiProcess_FlipWindingOrder | aiProcess_JoinIdenticalVertices;
+    // (assimp turns glTF's UVs to start at the bottom left like the other formats' before this flips them)
+    importFlags |= aiProcess_FlipUVs;
+    if (IsGltfPath(prepared.fullPath)) {
+        // glTF puts each mesh's place in the scene on its nodes (many models are stored turned or scaled), and a model here
+        // is one flat list of meshes, so the nodes' transforms are baked into the vertices
+        importFlags |= aiProcess_PreTransformVertices;
+    }
+    const aiScene* pScene = prepared.importer->ReadFile(prepared.fullPath, importFlags);
+
+    if (!pScene || pScene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !pScene->mRootNode) {
+        prepared.error = prepared.importer->GetErrorString();
+        return prepared;
+    }
+    prepared.scene = pScene;
+
+    prepared.modelDir = modelFilePath.parent_path().string();
+    if (!prepared.modelDir.empty()) {
+        prepared.modelDir += "/";
+    }
+
+    // Before the rest of the work, so the textures are being decoded meanwhile
+    if (requestTextures) {
+        RequestMaterialTextures(pScene, prepared.fullPath, prepared.modelDir);
+    }
+
+    prepared.model = std::make_unique<Model>();
+    ProcessMeshes(pScene, prepared.model.get(), prepared.vertices, prepared.indices);
+    if (!prepared.vertices.empty()) {
+        prepared.animeData = BuildAnimeVertexData(prepared.vertices, prepared.indices);
+    }
+
+    // CPU-side data for physics mesh colliders
+    prepared.model->CollisionData = std::make_shared<CollisionMeshData>();
+    prepared.model->CollisionData->vertices.reserve(prepared.vertices.size());
+    for (const Vertex& v : prepared.vertices) {
+        prepared.model->CollisionData->vertices.emplace_back(v.pos.x, v.pos.y, v.pos.z);
+    }
+    prepared.model->CollisionData->indices.assign(prepared.indices.begin(), prepared.indices.end());
+    return prepared;
+}
+
+void ModelManager::PrefetchModel(const std::string& filepath) {
+    if (m_ModelCache.count(filepath) != 0 || m_PrefetchedModels.count(filepath) != 0) {
+        return;
+    }
+
+    const std::string name = "model " + std::filesystem::path(filepath).filename().string();
+    m_PrefetchedModels.emplace(filepath, AssetJobLoader::GetInstance().Load(name,
+        [this, filepath] { return PrepareModel(filepath, /*requestTextures*/ true); }));
+}
+
+ModelManager::PreparedModel ModelManager::TakePreparedModel(const std::string& filepath) {
+    const auto it = m_PrefetchedModels.find(filepath);
+    if (it == m_PrefetchedModels.end()) {
+        return PrepareModel(filepath, /*requestTextures*/ false);
+    }
+
+    AssetJobLoader::Ticket<PreparedModel> ticket = it->second;
+    m_PrefetchedModels.erase(it);
+
+    // Waits if it is not done, committing the textures that are ready meanwhile
+    try {
+        return ticket.Take();
+    }
+    catch (const std::exception& exception) {
+        PreparedModel failed;
+        failed.error = exception.what();
+        return failed;
+    }
+}
+
 Model* ModelManager::LoadModel(const std::string& filepath) {
     if (!m_pDevice) {
         std::cerr << "ModelManager not initialized with RenderDevice!" << std::endl;
@@ -377,60 +650,27 @@ Model* ModelManager::LoadModel(const std::string& filepath) {
         return it->second.get();
     }
 
-    std::filesystem::path modelFilePath(filepath);
-    std::string fullPath = modelFilePath.string();
-
-    Assimp::Importer importer;
-    // Optimize for Vulkan/Modern APIs: Triangulate, Gen Normals, Flip UVs (Diligent uses Top-Left UVs)
-    unsigned int importFlags = aiProcess_Triangulate | aiProcess_GenSmoothNormals | aiProcess_CalcTangentSpace |
-        aiProcess_MakeLeftHanded | aiProcess_FlipWindingOrder | aiProcess_JoinIdenticalVertices;
-    // (assimp turns glTF's UVs to start at the bottom left like the other formats' before this flips them)
-    importFlags |= aiProcess_FlipUVs;
-    if (IsGltfPath(fullPath)) {
-        // glTF puts each mesh's place in the scene on its nodes (many models are stored turned or scaled), and a model here
-        // is one flat list of meshes, so the nodes' transforms are baked into the vertices
-        importFlags |= aiProcess_PreTransformVertices;
-    }
-    const aiScene* pScene = importer.ReadFile(fullPath, importFlags);
-
-    if (!pScene || pScene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !pScene->mRootNode) {
-        std::cerr << "Assimp error: " << importer.GetErrorString() << std::endl;
+    // The file read and the meshes converted: on a job thread already if the model was prefetched, else right here
+    PreparedModel prepared = TakePreparedModel(filepath);
+    if (!prepared.scene || !prepared.model) {
+        std::cerr << "Assimp error: " << prepared.error << std::endl;
         return nullptr;
     }
+    Model* pModel = prepared.model.get();
 
-    auto pModel = std::make_unique<Model>();
-    std::vector<Vertex> vertices;
-    std::vector<Uint32> indices;
-
-    std::string modelDir = modelFilePath.parent_path().string();
-    if (!modelDir.empty()) {
-        modelDir += "/";
-    }
-
-    // --- Pipeline Stages ---
-    ProcessMaterials(pScene, pModel.get(), modelDir, fullPath);
-    ProcessMeshes(pScene, pModel.get(), vertices, indices);
-    CreateHardwareBuffers(pModel.get(), vertices, indices);
-
-    // CPU-side data for physics mesh colliders
-    pModel->CollisionData = std::make_shared<CollisionMeshData>();
-    pModel->CollisionData->vertices.reserve(vertices.size());
-    for (const Vertex& v : vertices) {
-        pModel->CollisionData->vertices.emplace_back(v.pos.x, v.pos.y, v.pos.z);
-    }
-    pModel->CollisionData->indices.assign(indices.begin(), indices.end());
+    // --- Pipeline Stages (what touches the device, on the main thread) ---
+    ProcessMaterials(prepared.scene, pModel, prepared.modelDir, prepared.fullPath);
+    CreateHardwareBuffers(pModel, prepared.vertices, prepared.indices, prepared.animeData);
 
     // Only build if raytracing is enabled
     if (m_isRayTracingEnabled) {
-        BuildBLAS(pModel.get());
+        BuildBLAS(pModel);
     }
 
-    Model* rawPtr = pModel.get();
-
     // Optimized cache insertion
-    m_ModelCache.emplace(filepath, std::move(pModel));
+    m_ModelCache.emplace(filepath, std::move(prepared.model));
 
-    return rawPtr;
+    return pModel;
 }
 
 void ModelManager::ProcessMaterials(const aiScene* pScene, Model* pModel, const std::string& modelDir, const std::string& modelPath) {
@@ -479,8 +719,7 @@ void ModelManager::ProcessMaterials(const aiScene* pScene, Model* pModel, const 
         }
 
         // Texture extraction with standardized fallbacks
-        pbrMat.BaseColor = LoadMaterialTexture(pScene, modelPath, material, aiTextureType_BASE_COLOR, modelDir, currentMatHasPBR, true);
-        if (!pbrMat.BaseColor) pbrMat.BaseColor = LoadMaterialTexture(pScene, modelPath, material, aiTextureType_DIFFUSE, modelDir, currentMatHasPBR, true);
+        pbrMat.BaseColor = LoadSlotTexture(pScene, modelPath, material, modelDir, currentMatHasPBR, MaterialSlot::BaseColor);
 
         // Alpha mode. glTF names it. OBJ and FBX don't, so it is worked out from the opacity and the base color map:
         // a see-through factor means glass, a map with gaps means a cutout, and anything else is opaque.
@@ -515,17 +754,14 @@ void ModelManager::ProcessMaterials(const aiScene* pScene, Model* pModel, const 
         }
 
         // glTF packs roughness (green) and metallic (blue) into one image, which has a slot of its own
-        pbrMat.MetallicRoughness = LoadMaterialTexture(pScene, modelPath, material, aiTextureType_GLTF_METALLIC_ROUGHNESS, modelDir, currentMatHasPBR, false);
-        if (!pbrMat.MetallicRoughness) pbrMat.MetallicRoughness = LoadMaterialTexture(pScene, modelPath, material, aiTextureType_METALNESS, modelDir, currentMatHasPBR, false);
-        if (!pbrMat.MetallicRoughness) pbrMat.MetallicRoughness = LoadMaterialTexture(pScene, modelPath, material, aiTextureType_DIFFUSE_ROUGHNESS, modelDir, currentMatHasPBR, false);
+        pbrMat.MetallicRoughness = LoadSlotTexture(pScene, modelPath, material, modelDir, currentMatHasPBR, MaterialSlot::MetallicRoughness);
 
-        pbrMat.Normal = LoadMaterialTexture(pScene, modelPath, material, aiTextureType_NORMALS, modelDir, currentMatHasPBR, false);
+        pbrMat.Normal = LoadSlotTexture(pScene, modelPath, material, modelDir, currentMatHasPBR, MaterialSlot::Normal);
         if (!pbrMat.Normal) pbrMat.Normal = LoadBumpTexture(pScene, modelPath, material, modelDir, currentMatHasPBR);
 
-        pbrMat.AO = LoadMaterialTexture(pScene, modelPath, material, aiTextureType_AMBIENT_OCCLUSION, modelDir, currentMatHasPBR, false);
-        if (!pbrMat.AO) pbrMat.AO = LoadMaterialTexture(pScene, modelPath, material, aiTextureType_LIGHTMAP, modelDir, currentMatHasPBR, false);
+        pbrMat.AO = LoadSlotTexture(pScene, modelPath, material, modelDir, currentMatHasPBR, MaterialSlot::Occlusion);
 
-        pbrMat.Emissive = LoadMaterialTexture(pScene, modelPath, material, aiTextureType_EMISSIVE, modelDir, currentMatHasPBR, true);
+        pbrMat.Emissive = LoadSlotTexture(pScene, modelPath, material, modelDir, currentMatHasPBR, MaterialSlot::Emissive);
 
         // Emissive color (glTF emissiveFactor, OBJ Ke) and strength (KHR_materials_emissive_strength)
         aiColor3D emissiveColor(0.0f, 0.0f, 0.0f);
@@ -659,7 +895,8 @@ void ModelManager::ProcessMeshes(const aiScene* pScene, Model* pModel, std::vect
     }
 }
 
-void ModelManager::CreateHardwareBuffers(Model* pModel, const std::vector<Vertex>& vertices, const std::vector<Uint32>& indices) {
+void ModelManager::CreateHardwareBuffers(Model* pModel, const std::vector<Vertex>& vertices, const std::vector<Uint32>& indices,
+    const std::vector<AnimeVertexData>& animeData) {
     // Generate Staged Vertex Buffer
     BufferDesc VertBuffDesc{};
     VertBuffDesc.Name = "Model Vertex Buffer";
@@ -692,8 +929,6 @@ void ModelManager::CreateHardwareBuffers(Model* pModel, const std::vector<Vertex
 
     // Smooth normals and curvature for the Anime renderer's second vertex stream
     if (!vertices.empty()) {
-        const std::vector<AnimeVertexData> animeData = BuildAnimeVertexData(vertices, indices);
-
         BufferDesc AnimeBuffDesc{};
         AnimeBuffDesc.Name = "Model Anime Vertex Buffer";
         AnimeBuffDesc.Usage = USAGE_IMMUTABLE;
@@ -823,6 +1058,11 @@ void ModelManager::BuildBLAS(Model* pModel) {
 }
 
 void ModelManager::ClearCache() {
+    m_PrefetchedModels.clear();
+    {
+        std::lock_guard lock(m_TextureRequestMutex);
+        m_TextureRequests.clear();
+    }
     m_ModelCache.clear();
     m_TextureCache.clear();
     m_ScenePool.Clear();
