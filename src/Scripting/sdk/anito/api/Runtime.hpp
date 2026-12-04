@@ -2,6 +2,9 @@
 
 #include "Components.hpp"
 
+#include <sstream>
+#include <string>
+
 namespace anito {
 // ================================================================================================
 // Input / Time / Gui / Debug
@@ -29,6 +32,17 @@ struct Gui {
 
 struct Debug {
     static void log(const std::string& message) { detail::H().Log(message.c_str()); }
+    static void print(const std::string& message) { log(message); }
+    static void print(int value) { log(std::to_string(value)); }
+    static void print(float value) {
+        std::ostringstream text;
+        text << value;
+        log(text.str());
+    }
+    static void print(bool value) { log(value ? "true" : "false"); }
+    static void log(int value) { print(value); }
+    static void log(float value) { print(value); }
+    static void log(bool value) { print(value); }
 };
 
 } // namespace anito

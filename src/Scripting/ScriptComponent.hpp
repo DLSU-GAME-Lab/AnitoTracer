@@ -75,6 +75,9 @@ private:
     uint64_t m_boundRevision = 0;
 
     anito::ScriptBehaviour* m_instance = nullptr;
+    template <typename F>
+    void Guarded(const char* what, F&& call);
+    bool m_faulted = false; ///< A native fault (e.g. stack overflow) was caught; the instance is not called again.
     const anito::ScriptEntry* m_entry = nullptr;
     uint64_t m_instanceGeneration = 0;
     std::vector<void*> m_fieldPtrs;

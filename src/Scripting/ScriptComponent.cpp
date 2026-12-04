@@ -11,6 +11,18 @@
 #include "HierarchyFeatures/PrefabRef.hpp"
 #include "ObjectRef.hpp"
 
+#include <iostream>
+#include <type_traits>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <malloc.h>
+
 namespace {
 
 template <typename T>
@@ -29,7 +41,49 @@ private:
 // Prefix keeps script field ids from colliding with built-in ids such as m_guid.
 std::string FieldId(const ScriptField& field) { return "script." + field.name; }
 
+bool IsScriptFault(DWORD code) {
+    return code == EXCEPTION_STACK_OVERFLOW || code == EXCEPTION_ACCESS_VIOLATION ||
+           code == EXCEPTION_INT_DIVIDE_BY_ZERO || code == EXCEPTION_ILLEGAL_INSTRUCTION;
+}
+
+// Kept free of C++ objects so __try/__except is legal. Returns 0 on success, otherwise the fault code.
+DWORD RunProtected(void (*fn)(void*), void* context) {
+    __try {
+        fn(context);
+        return 0;
+    } __except (IsScriptFault(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        const DWORD code = GetExceptionCode();
+        if (code == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
+        return code;
+    }
+}
+
+const char* FaultName(DWORD code) {
+    switch (code) {
+    case EXCEPTION_STACK_OVERFLOW: return "native stack overflow";
+    case EXCEPTION_ACCESS_VIOLATION: return "access violation";
+    case EXCEPTION_INT_DIVIDE_BY_ZERO: return "integer divide by zero";
+    default: return "illegal instruction";
+    }
+}
+
+// Runs script code so a native fault is reported and contained instead of taking down the editor.
+template <typename F>
+bool CallScript(const char* what, F&& call) {
+    using Callable = std::remove_reference_t<F>;
+    const DWORD fault = RunProtected([](void* p) { (*static_cast<Callable*>(p))(); }, &call);
+    if (fault == 0) return true;
+    std::cout << "[Script] Runtime error: " << FaultName(fault) << " in " << what
+              << "; the script is disabled until it is recompiled or reloaded" << std::endl;
+    return false;
+}
+
 } // namespace
+
+template <typename F>
+void ScriptComponent::Guarded(const char* what, F&& call) {
+    if (!CallScript((m_scriptName + "." + what).c_str(), std::forward<F>(call))) m_faulted = true;
+}
 
 ScriptComponent::ScriptComponent(gbe::IInstanceManager<HierarchyObject>::Ref owner)
     : ComponentBase("ScriptComponent", owner) {}
@@ -39,9 +93,12 @@ ScriptComponent::~ScriptComponent() { ReleaseInstance(); }
 void ScriptComponent::ReleaseInstance() {
     if (!m_instance) return;
     ScriptModule::GetInstance().Unregister(this);
-    m_entry->destroy(m_instance);
+    anito::ScriptBehaviour* instance = m_instance;
+    const anito::ScriptEntry* entry = m_entry;
+    CallScript("destroy", [&] { entry->destroy(instance); });
     m_instance = nullptr;
     m_entry = nullptr;
+    m_faulted = false;
 }
 
 void ScriptComponent::EnsureInstance() {
@@ -65,13 +122,13 @@ void ScriptComponent::EnsureInstance() {
     m_entry = entry;
     // Only components holding native code need to be released before a reload.
     module.Register(this);
-    m_instance->OnStart();
+    Guarded("OnStart", [&] { m_instance->OnStart(); });
 }
 
 void ScriptComponent::OnUpdate(float deltaTime) {
     Refresh();
     EnsureInstance();
-    if (!m_instance) return;
+    if (!m_instance || m_faulted) return;
 
     ScriptHost::SetFrameDelta(deltaTime);
 
@@ -82,21 +139,21 @@ void ScriptComponent::OnUpdate(float deltaTime) {
     }
     // The instance can be released by a handler (e.g. hot reload or destroy), so recheck each time.
     for (const anito::ObjectId other : hits) {
-        if (!m_instance) return;
-        m_instance->OnCollisionEnter(anito::GameObject{other});
+        if (!m_instance || m_faulted) return;
+        Guarded("OnCollisionEnter", [&] { m_instance->OnCollisionEnter(anito::GameObject{other}); });
     }
-    if (m_instance) m_instance->OnUpdate(deltaTime);
+    if (m_instance && !m_faulted) Guarded("OnUpdate", [&] { m_instance->OnUpdate(deltaTime); });
 }
 
 void ScriptComponent::OnFixedUpdate(float deltaTime) {
     EnsureInstance();
-    if (!m_instance) return;
+    if (!m_instance || m_faulted) return;
     ScriptHost::SetFixedDelta(deltaTime);
-    m_instance->OnFixedUpdate(deltaTime);
+    Guarded("OnFixedUpdate", [&] { m_instance->OnFixedUpdate(deltaTime); });
 }
 
 void ScriptComponent::OnGUI_ReleaseEvent(float deltaTime) {
-    if (m_instance) m_instance->OnGUI(deltaTime);
+    if (m_instance && !m_faulted) Guarded("OnGUI", [&] { m_instance->OnGUI(deltaTime); });
 }
 
 void ScriptComponent::OnTrigger(const CollisionEnterTrigger& trigger) {
@@ -109,7 +166,10 @@ void ScriptComponent::OnTrigger(const CollisionEnterTrigger& trigger) {
 
 bool ScriptComponent::CallMethod(const char* method, const anito::Variant* args, uint32_t argc, anito::Variant* ret) {
     EnsureInstance();
-    return m_instance && m_instance->Call(method, args, argc, ret);
+    if (!m_instance || m_faulted) return false;
+    bool handled = false;
+    Guarded("Call", [&] { handled = m_instance->Call(method, args, argc, ret); });
+    return handled;
 }
 
 void ScriptComponent::BindScript(const std::string& scriptName) {

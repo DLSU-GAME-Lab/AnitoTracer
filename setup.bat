@@ -2,7 +2,8 @@
 setlocal enabledelayedexpansion
 
 :: --- CONFIGURATION ---
-set "VCPKG_DIR=vcpkg"
+:: Anchor to the script's folder; elevated shells start in System32
+set "VCPKG_DIR=%~dp0vcpkg"
 set "HASH_TO_CHECKOUT=908da3a305a0a8028d9602ab241b433652b3df69"
 :: ---------------------
 
@@ -57,10 +58,9 @@ echo Applying WinGet Certificate Error Patch...
 winget settings --enable BypassCertificatePinningForMicrosoftStore
 echo.
 
-:: 1. Install Tools via Winget forcing the main 'winget' repository source
-echo [1/3] Installing LLVM (Clang Compiler)...
-winget install LLVM.LLVM --source winget --silent --accept-source-agreements --accept-package-agreements
-if %errorLevel% neq 0 echo [WARNING] LLVM install exited with code %errorLevel%
+echo [1/3] Installing MSYS2.MSYS2 (Compiler)...
+winget install -e --id MSYS2.MSYS2 --source winget --silent --accept-source-agreements --accept-package-agreements
+if %errorLevel% neq 0 echo [WARNING] MSYS2 install exited with code %errorLevel%
 echo.
 
 echo [2/3] Installing CMake...
@@ -185,7 +185,7 @@ where git >nul 2>&1
 if %errorLevel% neq 0 (
     echo [FAIL] Git is not installed or not found in PATH.
     echo Please install Git and ensure it's in your system PATH.
-    goto :end
+    goto :end_script
 )
 
 echo Checking for Git LFS...

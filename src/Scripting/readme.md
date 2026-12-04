@@ -124,6 +124,140 @@ The work depends on whether the feature changes syntax:
 
 For example, adding `clamp(x, low, high)` does not need a grammar change: calls already use generic `name(args)` syntax. Add its accepted argument and return types to the analyzer and emit the corresponding C++ expression. A new syntax form such as `for item in collection` does require a grammar change, plus semantic handling and a C++ translation in the analyzer.
 
+## Language guarantees
+
+AnitoScript is a checked, C++-lowered component language rather than an interpreted VM. The lexer
+and parser build an ANTLR parse tree, the analyzer validates that tree and emits C++ in the same
+walk, and MSVC compiles the generated translation unit into a reloadable module.
+
+### Diagnostics and recovery
+
+Lexer, parser, and semantic diagnostics use `path(line:column): message` and retain the original
+source location. Syntax diagnostics include the unexpected token and ANTLR expectation, while
+semantic diagnostics describe the expected and actual names, types, or argument counts. Duplicate
+reports from lexer/parser recovery are suppressed.
+
+ANTLR's default recovery keeps the surrounding parse tree usable. The parser can still extract
+component names, methods, events, and exposed fields after a syntax error, but it deliberately
+skips semantic analysis and C++ generation for that file. A file's syntax errors do not prevent
+other files in the same compiler invocation from being semantically analyzed. The editor registry
+shows the diagnostics and preserves the last valid generated source and DLL while an edit is
+invalid.
+
+The semantic checker currently reports:
+
+* unknown/undeclared names, types, members, methods, handlers, and triggers;
+* type mismatches in initialization, assignment, return values, conditions, operators, and calls;
+* duplicate components, fields, methods, locals, handlers, and parameters;
+* assignment to constants, read-only properties, static APIs, or non-lvalues;
+* wrong function/event argument cardinality and one-based wrong argument type/ordinal;
+* control-flow mistakes such as `break` or `continue` outside loops; and
+* invalid array indexes, array element assignment, generic types, and unsupported values.
+
+### Constants
+
+Use `const` for component fields or local declarations:
+
+```text
+const float speedLimit = 12.0;
+
+fn updateSpeed() {
+    const next: float = speedLimit * Time.deltaTime;
+}
+```
+
+Constants require an initializer and may be used through nested member/index expressions, but the
+analyzer rejects plain and compound assignment to the constant value or its elements. A mutable
+local may shadow a constant field; the mutability check follows lexical scope rather than the
+global field name.
+
+### Expression hierarchy
+
+The grammar and analyzer enforce the following precedence from strongest to weakest:
+
+1. primary values, parentheses, member access, calls, and array indexing;
+2. unary `!` and `-`;
+3. multiplicative `*`, `/`, `%`;
+4. additive `+`, `-`;
+5. relational `<`, `>`, `<=`, `>=`;
+6. equality `==`, `!=`;
+7. logical `&&`;
+8. logical `||`;
+9. ternary `condition ? left : right`.
+
+Each level can nest inside higher-level expressions. Numeric operations promote `int` to `float`
+when needed. Relational operands must be numeric, logical operands must be Boolean, and the
+branches of a ternary must have compatible types. Parentheses can override the default hierarchy.
+
+```text
+let simple = 23 + 4 * 5;
+let complex = weighted(23, 4, 5) + 34 / 234 * values[0];
+let simpleBoolean = (simple < complex);
+let complexBoolean = (simpleBoolean || (complex >= 8)) && !false;
+
+if ((weighted(1, 2, 3) < complex) && !(complexBoolean || false)) {
+    values[0] = complex;
+}
+```
+
+Calls are checked at their signatures, including nested calls in arithmetic and Boolean
+expressions. Array indexing is an ordinary expression and participates in the same type and
+precedence checks. String concatenation, `vec3` arithmetic, and supported engine value operations
+are restricted to combinations with generated C++ support; unsupported combinations produce a
+specific operator/type diagnostic.
+
+### Heap and lifetime model
+
+There is no script-visible garbage collector or manual `new`/`delete` syntax. Heap ownership is
+represented by C++ RAII in the generated module:
+
+* `ScriptBehaviour` instances are created by the module factory with `new` and released by its
+  matching destroy function;
+* `array<T>` stores elements in `std::vector<T>`, so growth, copying, and destruction are managed
+  by C++ and happen on the native heap;
+* `GameObject`, component, script, prefab, and transform handles remain lightweight IDs/pointers
+  resolved by the host; scripts do not own engine lifetimes;
+* exposed fields remain in host storage, while private fields and local values are rebuilt with
+  the script instance and released when the scope/module ends.
+
+Array access is bounds-safe and reports misuse. `get()` returns the element type's default value outside the range,
+non-constant out-of-range `a[i]` writes modify a temporary scratch value instead of memory past the
+allocation, and `insert`/`removeAt` ignore invalid indexes. Every such access prints
+`[Script] Runtime error: array <op> index <i> is out of range (count = <n>)` to C++ standard output. Arrays do not currently support nested
+array element types or array literals; `array<T>` fields start empty and are populated with the
+collection methods.
+
+### Efficiency, advantages, and bottlenecks
+
+The analyzer performs semantic checking and lowering in one tree walk, avoiding a separate typed
+AST and duplicate expression traversal. Lexical scopes and API lookups use maps/sets, and static
+type metadata is assembled once. At runtime, generated C++ calls the SDK directly, so expression
+execution does not pay a bytecode or interpreter-dispatch cost.
+
+The main costs are:
+
+* ANTLR retains the parse tree and token stream while a file is analyzed;
+* changing a script regenerates and compiles one complete module translation unit, rather than
+  incrementally compiling a single component;
+* repeated `array<T>` insertion/removal can shift elements and vector growth can reallocate;
+* API calls cross the host function-table boundary to resolve engine objects; and
+* debouncing reduces redundant builds, but the valid-edit-to-DLL path still depends on MSVC startup
+  and link time.
+
+File write times are cached, editor rescans are throttled, generated source is unchanged-checked,
+and the last working module remains loaded on errors. These choices favor deterministic recovery
+and native runtime speed over an incremental in-process interpreter.
+
+## Optimizations
+
+`ScriptAnalyzer` optimizes while lowering, before the transpiler sees the C++:
+
+- **Constant folding**: literal arithmetic, comparisons, `!`, unary `-`, `&&`/`||` and constant `?:` are evaluated at compile time. Int overflow, int divide/modulo by zero and non-finite floats are left unfolded.
+- **Dead code elimination**: `if`/`while` with a constant condition keep only the live branch, and statements after `return`/`break`/`continue` are dropped. Dead code is still type-checked, so its errors are reported.
+- **Strength reduction**: `x*2^n` becomes `x << n` (int), `x*2` becomes `x + x` (float, plain names only), `x/2^n` becomes `x * (1/2^n)` (float), and `x+0`, `x-0`, `x*1`, `x/1` become `x`.
+
+The script editor's **Print Optimized Code** button compiles the current tab and prints the resulting C++ to `std::cout`.
+
 ## Scripting API by category
 
 `.ascript` follows a handle-based model: component and object handles expose instance members, while helper APIs such as `Scene`, `Input`, and `Time` are static.
@@ -134,11 +268,12 @@ For example, adding `clamp(x, low, high)` does not need a grammar change: calls 
 | Physics | `rigidbody.velocity/angularVelocity/mass/simulated/rotation/worldGravity`, `addForce/addTorque/addImpulse/teleport/lockRotation/raycast` (`raycasthit`); `worldGravity` is global gravity accessed through a valid Rigidbody handle |
 | Camera | `gameobject.camera` returns a Camera handle; `camera.fov/aspect/nearPlane/farPlane`; `Scene.mainCamera()` returns the active camera's GameObject |
 | Audio | `audiosource.play/stop/playDetached/volume/loop/pitch/spatialized/setDistance` |
-| Component / GameObject getters | `owner`, `name`, `parent`, `root`, `child(i)`, `findChild`, `transform`, `rigidbody`, `collider`, `audioSource`, `camera`, `getScript/hasScript/addScript`, `hasComponent`, `addRigidbody/addBoxCollider/addSphereCollider/addCapsuleCollider`, `destroy`, `valid()` |
+| Animation | `animation.clip` (project-relative `.anim` path), `hasClip/isPlaying/duration/time/speed/loop`, `play/pause/resume/stop` |
+| Component / GameObject getters | `owner`, `name`, `parent`, `root`, `child(i)`, `findChild`, `transform`, `rigidbody`, `collider`, `audioSource`, `animation`, `camera`, `getScript/hasScript/addScript`, `hasComponent`, `addRigidbody/addBoxCollider/addSphereCollider/addCapsuleCollider`, `destroy`, `valid()` |
 | Scene | `Scene.find/findWithScript/instantiate/createEmpty/createPrimitive/none/mainCamera` |
 | Scripts | `script.call/callFloat/callInt/callBool/callVec3/callObject`, `gameobject.sendMessage`; every `fn` with simple parameter types is callable |
 | Input / Time | `Input.getAction/mouseDelta/mousePosition`, `Time.time/deltaTime/fixedDeltaTime` |
-| GUI / Debug | `Gui.worldToScreen/fillRect/drawRect` (inside `on GUI`), `Debug.log` |
+| GUI / Debug | `Gui.worldToScreen/fillRect/drawRect` (inside `on GUI`), `print`, `log`, `Debug.print`, `Debug.log` (write a string, int, float or bool to C++ standard output) |
 | Math | `Mathf`, `Vector3`, `Quaternion` (degrees), `Random`, plus `vec3`/`quat` members |
 | Collections / assets | generic `array<T>` (storable element types): `count`, `add`, `insert`, `removeAt`, `clear`, `get(i)`, `a[i]` (read/write), `contains`, `indexOf`, `prune()` (handle elements); `prefab` and `transform` `@field`s |
 
@@ -175,7 +310,7 @@ Component ABI tables, component bridge functions, and their `GetAPI()` declarati
 * `tools/script_api_codegen.cpp`: emits generated component SDK and host-binding code.
 * `../Common/ScriptApiRegistry.hpp`: component registration macros, type mappings, and conformance helpers.
 * `sdk/AnitoScriptSDK.hpp`: umbrella include for the script SDK.
-* `sdk/anito/host/`: stable host/module ABI; current `ANITO_SCRIPT_ABI_VERSION` is 6.
+* `sdk/anito/host/`: stable host/module ABI; current `ANITO_SCRIPT_ABI_VERSION` is 7.
 * `sdk/anito/api/`: handle classes and static wrappers called by generated scripts.
 * `sdk/anito/Math.hpp`: `Vec3`, `Quat`, `Mathf`, `Vector3`, `Quaternion`, and `Random`.
 * `ScriptHostAPI.cpp`: assembles the host function tables; implementations are grouped under `ScriptHostAPI/`.

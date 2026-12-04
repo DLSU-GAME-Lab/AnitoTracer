@@ -5,6 +5,10 @@ set(CUR_TARGET_NAME anito_${CUR_TARGET_SUBLIBNAME})
 #ANTLR GRAMMAR -> C++ (regenerated whenever a .g4 changes)
 find_program(ANTLR_JAVA_EXECUTABLE java)
 if(NOT ANTLR_JAVA_EXECUTABLE)
+	find_package(Java 11 COMPONENTS Runtime QUIET)
+	set(ANTLR_JAVA_EXECUTABLE "${Java_JAVA_EXECUTABLE}")
+endif()
+if(NOT ANTLR_JAVA_EXECUTABLE)
 	message(FATAL_ERROR "Java is required to generate the script parser. Run setup.bat to install it.")
 endif()
 if(NOT EXISTS "${ANTLR_JAR}")
@@ -42,6 +46,8 @@ add_library(${LANG_TARGET} STATIC
 	ScriptParser.hpp
 	ScriptAnalyzer.cpp
 	ScriptAnalyzer.hpp
+	ScriptLanguage.cpp
+	ScriptLanguage.hpp
 	ScriptTranspiler.cpp
 	ScriptTranspiler.hpp
 	${ANTLR_GRAMMARS}
@@ -68,6 +74,7 @@ set(SCRIPT_HOST_API_LAYOUT
 	static:time:TimeAPI:time:Runtime
 	static:gui:GuiAPI:gui:Runtime
 	static:field:FieldAPI:field:Runtime
+	component:animation
 )
 
 # Component annotations are compiled separately so the language core consumes metadata without
@@ -248,6 +255,11 @@ target_link_libraries(${CUR_TARGET_NAME}
 )
 
 if(BUILD_TESTING)
+	add_executable(script_language_tests tests/ScriptLanguageTests.cpp)
+	target_include_directories(script_language_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/sdk")
+	target_link_libraries(script_language_tests PRIVATE anito::scriptlang)
+	add_test(NAME script_language_tests COMMAND script_language_tests)
+
 	add_executable(script_api_layout_tests tests/ScriptApiLayoutTests.cpp)
 	add_dependencies(script_api_layout_tests anito_scriptapi_codegen)
 	target_include_directories(script_api_layout_tests PRIVATE
@@ -260,6 +272,20 @@ if(BUILD_TESTING)
 			"-DOUTPUT_ROOT=${CMAKE_CURRENT_BINARY_DIR}/script_api_codegen_tests"
 			"-DCOMPONENT_ROOT=${SCRIPT_API_COMPONENT_ROOT}"
 			-P "${CMAKE_CURRENT_SOURCE_DIR}/tests/ScriptApiCodegenTests.cmake"
+	)
+	set(animation_test_source "${CMAKE_CURRENT_BINARY_DIR}/script_api_tests/AnimationScript.gen.cpp")
+	add_custom_command(
+		OUTPUT "${animation_test_source}"
+		COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/script_api_tests"
+		COMMAND $<TARGET_FILE:anito_scriptc> "${animation_test_source}"
+			"${CMAKE_CURRENT_SOURCE_DIR}/tests/AnimationScript.ascript"
+		DEPENDS anito_scriptc "${CMAKE_CURRENT_SOURCE_DIR}/tests/AnimationScript.ascript"
+		VERBATIM
+	)
+	add_library(script_animation_api_compile OBJECT "${animation_test_source}")
+	add_dependencies(script_animation_api_compile anito_scriptapi_codegen)
+	target_include_directories(script_animation_api_compile PRIVATE
+		"${CMAKE_CURRENT_SOURCE_DIR}/sdk" "${SCRIPT_API_GENERATED_SDK}"
 	)
 	if(WIN32)
 		set(sample_script "${CMAKE_SOURCE_DIR}/SampleProjects/Scripting/Scripts/SpinAndBob.ascript")
