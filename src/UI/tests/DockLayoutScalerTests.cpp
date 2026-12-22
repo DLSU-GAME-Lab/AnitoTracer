@@ -186,14 +186,14 @@ int main()
     };
     for (int i = 0; i < 4; ++i)
         defaultFrame(1920, 1080);
-    CheckNear(Ratio(0x08BD597D), 373.0f / 1262.0f, "Default layout horizontal split");
-    CheckNear(Ratio(0x0000000E), 330.0f / 658.0f, "Default layout vertical split");
-    CheckNear(Ratio(0x0000000D), 1.0f - 442.0f / 887.0f, "Default layout nested split");
+    CheckNear(Ratio(0x08BD597D), 307.0f / 1262.0f, "Default layout horizontal split");
+    CheckNear(Ratio(0x0000000E), 355.0f / 655.0f, "Default layout vertical split");
+    CheckNear(Ratio(0x0000000D), 1.0f - 596.0f / 953.0f, "Default layout nested split");
     for (int i = 0; i < 4; ++i)
         defaultFrame(1264, 681);
-    CheckNear(Ratio(0x08BD597D), 373.0f / 1262.0f, "Default layout resized horizontal split");
-    CheckNear(Ratio(0x0000000E), 330.0f / 658.0f, "Default layout resized vertical split");
-    CheckNear(Ratio(0x0000000D), 1.0f - 442.0f / 887.0f, "Default layout resized nested split");
+    CheckNear(Ratio(0x08BD597D), 307.0f / 1262.0f, "Default layout resized horizontal split");
+    CheckNear(Ratio(0x0000000E), 355.0f / 655.0f, "Default layout resized vertical split");
+    CheckNear(Ratio(0x0000000D), 1.0f - 596.0f / 953.0f, "Default layout resized nested split");
     ImGui::DestroyContext();
     std::puts("Dock layout scaler tests passed");
     return 0;
