@@ -5,6 +5,7 @@
 #include "Models/ModelManager.hpp"
 
 #include "AudioManager.hpp"
+#include "Types/AnimationClip.hpp"
 
 namespace {
     struct ProjectLoadScope {
@@ -34,6 +35,7 @@ namespace {
 AssetPipeline::AssetPipeline() {
 	gbe::AssetType::register_value(ASSETTYPE_TEXTURE);
     gbe::AssetType::register_value(ASSETTYPE_AUDIO);
+    gbe::AssetType::register_value(ASSETTYPE_ANIMATION);
 
     RegisterAssetType<IModel>({ ".obj", ".fbx", ".gltf", ".glb" }, ModelManager::GetInstance());
 
@@ -44,6 +46,17 @@ AssetPipeline::AssetPipeline() {
         ".ani",
         [](const fs::path& src) { 
             return AudioManager::GetInstance().LoadClip(src.string());
+        },
+        false,
+        gbe::BatchLoader::MetaNamingStrategy::AppendToFilename
+    );
+
+    gbe::BatchLoader::RegisterCategory<AnimationClip>(
+        ASSETTYPE_ANIMATION,
+        { ".anim" },
+        ".ani",
+        [](const fs::path& src) {
+            return AnimationAssetRegistry::Load(src);
         },
         false,
         gbe::BatchLoader::MetaNamingStrategy::AppendToFilename

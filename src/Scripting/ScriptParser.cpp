@@ -9,6 +9,7 @@
 
 #include <cstdlib>
 #include <optional>
+#include <set>
 
 namespace {
 
@@ -19,14 +20,19 @@ public:
     ErrorCollector(const std::filesystem::path& path, std::vector<std::string>& errors)
         : m_path(path), m_errors(errors) {}
 
-    void syntaxError(antlr4::Recognizer*, antlr4::Token*, size_t line, size_t column,
+    void syntaxError(antlr4::Recognizer*, antlr4::Token* token, size_t line, size_t column,
                      const std::string& message, std::exception_ptr) override {
-        m_errors.push_back(m_path.string() + "(" + std::to_string(line) + ":" + std::to_string(column) + "): " + message);
+        std::string diagnostic = m_path.string() + "(" + std::to_string(line) + ":" +
+            std::to_string(column) + "): syntax error";
+        if (token && !token->getText().empty()) diagnostic += " at '" + token->getText() + "'";
+        diagnostic += ": " + message;
+        if (m_reported.insert(diagnostic).second) m_errors.push_back(std::move(diagnostic));
     }
 
 private:
     const std::filesystem::path& m_path;
     std::vector<std::string>& m_errors;
+    std::set<std::string> m_reported;
 };
 
 std::string Where(const std::filesystem::path& path, antlr4::ParserRuleContext* ctx) {
@@ -189,6 +195,7 @@ void ReadField(Parser::FieldDeclContext* decl, const std::filesystem::path& path
 std::vector<ScriptDescriptor> ScriptParser::Parse(const std::string& source,
                                                   const std::filesystem::path& path,
                                                   std::vector<std::string>& errors) {
+    const size_t errorsBefore = errors.size();
     // Keep lexer and parser diagnostics in the same source-aware error list consumed by the editor.
     antlr4::ANTLRInputStream input(source);
     anito_script::AnitoScriptLexer lexer(&input);
@@ -203,7 +210,7 @@ std::vector<ScriptDescriptor> ScriptParser::Parse(const std::string& source,
 
     // ANTLR recovers from syntax errors, so declarations before the error are still reported.
     Parser::ScriptContext* tree = parser.script();
-    const bool syntaxClean = errors.empty();
+    const bool syntaxClean = errors.size() == errorsBefore;
 
     // Extract declarations even from a recovered tree so the editor can still show partial metadata.
     std::vector<ScriptDescriptor> result;

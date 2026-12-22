@@ -4,6 +4,8 @@ set(CUR_TARGET_NAME anito_${CUR_TARGET_SUBLIBNAME})
 
 set(${CUR_TARGET_NAME}_src
 	AssetPipeline.cpp
+	Types/AnimationClip.cpp
+	Types/AnimationClip.hpp
 	ProjectSceneLoadManager.cpp
 	ProjectSceneLoadManager.hpp
 )

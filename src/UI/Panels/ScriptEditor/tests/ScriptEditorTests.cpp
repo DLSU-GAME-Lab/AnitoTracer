@@ -1,7 +1,9 @@
 #include "../EditorCommands.hpp"
 #include "../EditorKeyBindings.hpp"
 #include "../LineLayout.hpp"
+#include "../TextSearch.hpp"
 #include "../../FileOpeners/ScriptFileOpener.hpp"
+#include "ScriptLanguage.hpp"
 
 #include "imgui.h"
 
@@ -143,6 +145,66 @@ namespace
         ImGui::EndFrame();
         ImGui::DestroyContext();
     }
+
+    void TestLanguageServices()
+    {
+        const std::string source =
+            "component Player {\\n"
+            "  @field float speed = 2.5; // movement\\n"
+            "  on Update(dt) { owner.transform.rotate(Vector3.up, spe); }\\n"
+            "}\\n";
+        const auto tokens = Diligent::ScriptLanguage::Highlight(source);
+        Check(!tokens.empty(), "lexer produced no syntax tokens");
+
+        bool foundKeyword = false;
+        bool foundType = false;
+        bool foundNumber = false;
+        bool foundComment = false;
+        bool foundAnnotation = false;
+        for (const auto& token : tokens)
+        {
+            foundKeyword |= token.kind == Diligent::ScriptLanguage::TokenKind::Keyword;
+            foundType |= token.kind == Diligent::ScriptLanguage::TokenKind::Type;
+            foundNumber |= token.kind == Diligent::ScriptLanguage::TokenKind::Number;
+            foundComment |= token.kind == Diligent::ScriptLanguage::TokenKind::Comment;
+            foundAnnotation |= token.kind == Diligent::ScriptLanguage::TokenKind::Annotation;
+        }
+        Check(foundKeyword && foundType && foundNumber && foundComment && foundAnnotation,
+              "syntax token categories are incomplete");
+
+        const std::size_t cursor = source.find("spe)") + 3;
+        const auto completion = Diligent::ScriptLanguage::Complete(source, cursor, {});
+        Check(completion.prefix == "spe", "completion prefix is incorrect");
+        Check(!completion.words.empty() && completion.words.front() == "speed",
+              "completion did not prefer an identifier recognized in this script");
+
+        const auto uppercasePrefix = Diligent::ScriptLanguage::Complete("SPE", 3, { "speed" });
+        Check(!uppercasePrefix.words.empty() && uppercasePrefix.words.front() == "speed",
+              "completion filtering is not case-insensitive");
+
+        const auto mixedCaseProjectWord =
+            Diligent::ScriptLanguage::Complete("cam", 3, { "CameraController" });
+        Check(!mixedCaseProjectWord.words.empty() && mixedCaseProjectWord.words.front() == "CameraController",
+              "completion did not match differently cased project words");
+
+        const auto annotation = Diligent::ScriptLanguage::Complete("@fi", 3, std::vector<std::string>{});
+        Check(!annotation.words.empty() && annotation.words.front() == "field",
+              "annotation completion is incorrect");
+    }
+
+    void TestFind()
+    {
+        TextBuffer buffer;
+        buffer.SetText("Foo bar foo\nbaz FOO");
+        Check(TextSearch::FindInLine("Foo bar foo", "foo").size() == 2, "find is not case-insensitive");
+        Check(TextSearch::CountMatches(buffer, "foo") == 3, "find count is incorrect");
+        const auto next = TextSearch::Find(buffer, "foo", { 0, 1 }, true);
+        Check(next && next->begin == TextPosition{ 0, 8 }, "find next is incorrect");
+        const auto wrapped = TextSearch::Find(buffer, "foo", { 1, 5 }, true);
+        Check(wrapped && wrapped->begin == TextPosition{ 0, 0 }, "find does not wrap");
+        const auto previous = TextSearch::Find(buffer, "foo", { 0, 8 }, false);
+        Check(previous && previous->begin == TextPosition{ 0, 0 }, "find previous is incorrect");
+    }
 }
 
 int main()
@@ -154,6 +216,8 @@ int main()
         TestDocument(path);
         TestOpener(path);
         TestLayout();
+        TestLanguageServices();
+        TestFind();
         std::filesystem::remove(path);
         return 0;
     }

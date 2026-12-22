@@ -3,7 +3,13 @@
 
 #include <antlr4-runtime.h>
 
+#include <climits>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 
@@ -15,7 +21,7 @@ using P = anito_script::AnitoScriptParser;
 // sdk/anito/Api.hpp by naming convention: property `foo` -> foo() / setFoo(v), method `bar` -> bar(...).
 enum class T {
     Error, Void, Float, Int, Bool, String, Vec3, Quat,
-    GameObject, Transform, Rigidbody, Collider, AudioSource, Camera, Script, Prefab, RaycastHit,
+    GameObject, Transform, Rigidbody, Collider, AudioSource, Animation, Camera, Script, Prefab, RaycastHit,
     // Static API classes: only usable as the base of a member access.
     SMathf, SVector3, SQuaternion, SRandom, STime, SInput, SScene, SGui, SDebug
 };
@@ -35,7 +41,8 @@ bool Marshalable(T t) { return t == T::Float || t == T::Int || t == T::Bool || t
 const std::map<std::string, T> kStorableNames = {
     {"float", T::Float}, {"int", T::Int}, {"bool", T::Bool}, {"string", T::String}, {"vec3", T::Vec3},
     {"quat", T::Quat}, {"gameobject", T::GameObject}, {"transform", T::Transform}, {"rigidbody", T::Rigidbody},
-    {"collider", T::Collider}, {"audiosource", T::AudioSource}, {"camera", T::Camera}, {"script", T::Script}, {"prefab", T::Prefab},
+    {"collider", T::Collider}, {"audiosource", T::AudioSource}, {"animation", T::Animation},
+    {"camera", T::Camera}, {"script", T::Script}, {"prefab", T::Prefab},
     {"raycasthit", T::RaycastHit}};
 
 const std::map<std::string, T> kStaticNames = {
@@ -191,7 +198,8 @@ const TypeInfo* Info(T t) {
         {T::GameObject,
          {"",
           {{"name", S, true}, {"transform", T::Transform}, {"rigidbody", T::Rigidbody}, {"collider", T::Collider},
-           {"audioSource", T::AudioSource}, {"camera", T::Camera}, {"parent", G, true}, {"root", G},
+           {"audioSource", T::AudioSource}, {"animation", T::Animation}, {"camera", T::Camera},
+           {"parent", G, true}, {"root", G},
            {"childCount", I}, {"componentCount", I}},
           {Md{"valid", B, {}}, Md{"getScript", T::Script, {S}}, Md{"hasScript", B, {S}}, Md{"addScript", T::Script, {S}},
            Md{"componentName", S, {I}}, Md{"hasComponent", B, {S}}, Md{"addRigidbody", T::Rigidbody, {F}},
@@ -245,7 +253,7 @@ const TypeInfo* Info(T t) {
          {"anito::Gui",
           {},
           {Md{"worldToScreen", V3, {V3}}, Md{"fillRect", Vd, {V3, V3, V3, F}}, Md{"drawRect", Vd, {V3, V3, V3, F, F}}}}},
-        {T::SDebug, {"anito::Debug", {}, {Md{"log", Vd, {S}}}}},
+        {T::SDebug, {"anito::Debug", {}, {Md{"log", Vd, {S}}, Md{"print", Vd, {S}}}}},
     };
     const auto it = table.find(t);
     return it != table.end() ? &it->second : nullptr;
@@ -271,11 +279,133 @@ std::string SetterName(const std::string& property) {
     return out;
 }
 
+// A compile-time known scalar. Constant folding and dead code elimination work on these.
+struct Const {
+    T t = T::Error; // Int, Float or Bool
+    int i = 0;
+    float f = 0.0f;
+    bool b = false;
+    float AsFloat() const { return t == T::Int ? static_cast<float>(i) : f; }
+};
+
 // Analysis carries a source type alongside its emitted C++ expression, avoiding a second AST pass.
+// `k` is set when the expression's value is known at compile time.
 struct V {
     T t = T::Error;
     std::string c;
+    std::optional<Const> k;
 };
+
+Const IntConst(int v) { Const k; k.t = T::Int; k.i = v; return k; }
+Const FloatConst(float v) { Const k; k.t = T::Float; k.f = v; return k; }
+Const BoolConst(bool v) { Const k; k.t = T::Bool; k.b = v; return k; }
+
+std::string FloatText(float f) {
+    char buffer[40];
+    std::snprintf(buffer, sizeof(buffer), "%.9g", f);
+    std::string text = buffer;
+    if (text.find_first_of(".e") == std::string::npos) text += ".0";
+    text += "f";
+    return std::signbit(f) ? "(" + text + ")" : text;
+}
+
+V ConstV(const Const& k) {
+    switch (k.t) {
+    case T::Int: return {T::Int, k.i < 0 ? "(" + std::to_string(k.i) + ")" : std::to_string(k.i), k};
+    case T::Float: return {T::Float, FloatText(k.f), k};
+    default: return {T::Bool, k.b ? "true" : "false", k};
+    }
+}
+
+bool InIntRange(long long v) { return v > INT_MIN && v <= INT_MAX; }
+
+// ---- optimizations (constant folding and strength reduction) ----
+
+// Constant folding for + - * / %. Declines when folding could change behavior (division by zero, overflow).
+std::optional<V> FoldArith(const std::string& op, const Const& a, const Const& b) {
+    if (a.t == T::Int && b.t == T::Int) {
+        const long long x = a.i, y = b.i;
+        long long v = 0;
+        if (op == "+") v = x + y;
+        else if (op == "-") v = x - y;
+        else if (op == "*") v = x * y;
+        else if (y == 0) return std::nullopt;
+        else v = op == "/" ? x / y : x % y;
+        if (!InIntRange(v)) return std::nullopt;
+        return ConstV(IntConst(static_cast<int>(v)));
+    }
+    const float x = a.AsFloat(), y = b.AsFloat();
+    float v = 0.0f;
+    if (op == "+") v = x + y;
+    else if (op == "-") v = x - y;
+    else if (op == "*") v = x * y;
+    else if (y == 0.0f) return std::nullopt;
+    else v = op == "/" ? x / y : std::fmod(x, y);
+    if (!std::isfinite(v)) return std::nullopt;
+    return ConstV(FloatConst(v));
+}
+
+bool Compare(const std::string& op, const Const& a, const Const& b) {
+    if (a.t == T::Bool && b.t == T::Bool) return op == "==" ? a.b == b.b : a.b != b.b;
+    if (a.t == T::Int && b.t == T::Int) {
+        if (op == "<") return a.i < b.i;
+        if (op == ">") return a.i > b.i;
+        if (op == "<=") return a.i <= b.i;
+        if (op == ">=") return a.i >= b.i;
+        return op == "==" ? a.i == b.i : a.i != b.i;
+    }
+    const float x = a.AsFloat(), y = b.AsFloat();
+    if (op == "<") return x < y;
+    if (op == ">") return x > y;
+    if (op == "<=") return x <= y;
+    if (op == ">=") return x >= y;
+    return op == "==" ? x == y : x != y;
+}
+
+bool IsConstNumber(const V& v, float value) { return v.k && v.k->t != T::Bool && v.k->AsFloat() == value; }
+
+// Operands that can be repeated in generated code without repeating side effects.
+bool IsPlainName(const std::string& text) {
+    if (text.empty()) return false;
+    for (const char ch : text) if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '_') return false;
+    return true;
+}
+
+// Strength reduction: replaces an operation with a cheaper equivalent when one operand is a constant.
+//   x + 0, x - 0, x * 1, x / 1  -> x
+//   int x * 2^n                  -> x << n
+//   float x * 2                  -> x + x
+//   float x / 2^n                -> x * (1 / 2^n)   (exact for powers of two)
+std::optional<V> ReduceStrength(const std::string& op, const V& l, const V& r, T result) {
+    if (l.k.has_value() == r.k.has_value()) return std::nullopt;
+    const V& x = l.k ? r : l;
+    const Const& c = l.k ? *l.k : *r.k;
+    const bool constOnRight = r.k.has_value();
+    const auto plain = [&](const V& v) { return V{v.t, v.c}; };
+
+    if (op == "+" && IsConstNumber(l.k ? l : r, 0.0f) && x.t == result) return plain(x);
+    if (op == "-" && constOnRight && c.AsFloat() == 0.0f && x.t == result) return plain(x);
+    if (op == "/" && constOnRight && c.AsFloat() == 1.0f && x.t == result) return plain(x);
+    if (op == "*") {
+        if (c.AsFloat() == 1.0f && x.t == result) return plain(x);
+        if (x.t == T::Int && c.t == T::Int && c.i > 1 && (c.i & (c.i - 1)) == 0) {
+            int shift = 0;
+            while ((1 << shift) != c.i) ++shift;
+            return V{T::Int, "(" + x.c + " << " + std::to_string(shift) + ")"};
+        }
+        if (result == T::Float && x.t == T::Float && c.AsFloat() == 2.0f && IsPlainName(x.c)) {
+            return V{T::Float, "(" + x.c + " + " + x.c + ")"};
+        }
+    }
+    if (op == "/" && constOnRight && result == T::Float && x.t == T::Float) {
+        const float divisor = c.AsFloat();
+        int exponent = 0;
+        if (divisor > 1.0f && divisor < 1.0e30f && std::frexp(divisor, &exponent) == 0.5f) {
+            return V{T::Float, "(" + x.c + " * " + FloatText(1.0f / divisor) + ")"};
+        }
+    }
+    return std::nullopt;
+}
 
 struct MethodSig {
     T ret = T::Void;
@@ -404,6 +534,7 @@ private:
 
     std::string AnalyzeComponent(P::ComponentDeclContext* component) {
         m_fields.clear();
+        m_constFields.clear();
         m_methods.clear();
         m_refFields.clear();
 
@@ -422,6 +553,10 @@ private:
                 CheckName(field, name);
                 const T type = ResolveType(field->type(), false);
                 if (!m_fields.emplace(name, type).second) Report(field, "duplicate field '" + name + "'");
+                if (field->CONST()) {
+                    if (!field->expr()) Report(field, "constant field '" + name + "' needs an initializer");
+                    m_constFields.insert(name);
+                }
             } else if (auto* method = member->methodDecl()) {
                 const std::string name = method->name->getText();
                 CheckName(method, name);
@@ -455,6 +590,7 @@ private:
         std::string invoke;    // @method dispatch cases
         std::string call;      // script-to-script dispatch cases (all callable methods)
         size_t exposedIndex = 0;
+        m_className = component->name->getText();
         m_indent = 1;
 
         for (auto* member : component->member()) {
@@ -498,11 +634,11 @@ private:
             if (declared == T::Prefab || declared == T::Transform) {
                 // Reference slots are resolved on every read so inspector edits and destroyed targets are seen.
                 init += ",\n          _f_" + name + "(" + slot + ")";
-                Emit("void* _f_" + name + ";");
+                Emit(std::string(field->CONST() ? "void* const " : "void* ") + "_f_" + name + ";");
                 m_refFields.insert(name);
             } else {
                 init += ",\n          " + name + "(*static_cast<" + Cpp(declared) + "*>(" + slot + "))";
-                Emit(Cpp(declared) + "& " + name + ";");
+                Emit(std::string(field->CONST() ? "const " : "") + Cpp(declared) + "& " + name + ";");
             }
             return;
         }
@@ -516,7 +652,8 @@ private:
             }
             value = "= " + v.c;
         }
-        Emit(Cpp(declared) + " " + name + " " + (value == "{}" ? "{}" : value) + ";");
+        const std::string constant = field->CONST() ? "const " : "";
+        Emit(constant + Cpp(declared) + " " + name + " " + (value == "{}" ? "{}" : value) + ";");
     }
 
     void EmitMethod(P::MethodDeclContext* method, std::string& invoke, std::string& call) {
@@ -607,7 +744,9 @@ private:
         m_ret = ret;
         m_loopDepth = 0;
         m_scopes.clear();
+        m_constScopes.clear();
         m_scopes.emplace_back();
+        m_constScopes.emplace_back();
         for (const auto& [name, type] : params) {
             if (!m_scopes.back().emplace(name, type).second) Report(block, "duplicate parameter '" + name + "'");
         }
@@ -615,19 +754,26 @@ private:
         Directive(owner);
         Emit(signature + " {");
         ++m_indent;
+        std::string label = m_className + ".";
+        if (auto* method = dynamic_cast<P::MethodDeclContext*>(owner)) label += method->name->getText();
+        else if (auto* handler = dynamic_cast<P::EventHandlerContext*>(owner)) label += "on " + handler->name->getText();
+        Emit("anito::CallFrame anitoFrame(\"" + label + "\");");
+        Emit(std::string("if (!anitoFrame.ok()) return") + (ret == T::Void ? ";" : " {};"));
         for (const auto& [name, type] : params) Emit("(void)" + name + ";");
-        for (auto* stmt : block->stmt()) CheckStmt(stmt);
+        EmitStatements(block->stmt());
         --m_indent;
         Emit("}");
         *m_out += "\n";
         m_scopes.pop_back();
+        m_constScopes.pop_back();
     }
 
     // ---- scopes ----
 
-    void Declare(const std::string& name, T type, antlr4::ParserRuleContext* ctx) {
+    void Declare(const std::string& name, T type, antlr4::ParserRuleContext* ctx, bool constant = false) {
         CheckName(ctx, name);
         if (!m_scopes.back().emplace(name, type).second) Report(ctx, "'" + name + "' is already declared in this scope");
+        else if (constant) m_constScopes.back().insert(name);
     }
 
     bool Lookup(const std::string& name, T& out) const {
@@ -643,10 +789,32 @@ private:
         return false;
     }
 
+    bool IsConstant(const std::string& name) const {
+        for (size_t i = m_scopes.size(); i > 0; --i) {
+            if (m_scopes[i - 1].count(name)) return m_constScopes[i - 1].count(name) != 0;
+        }
+        return m_constFields.count(name) != 0;
+    }
+
+    bool IsConstantTarget(P::ExprContext* expr) const {
+        if (auto* primary = dynamic_cast<P::PrimaryExprContext*>(expr)) {
+            auto* id = dynamic_cast<P::IdentifierContext*>(primary->primary());
+            return id && IsConstant(id->ID()->getText());
+        }
+        if (auto* index = dynamic_cast<P::IndexExprContext*>(expr)) {
+            return IsConstantTarget(index->expr()[0]);
+        }
+        if (auto* member = dynamic_cast<P::MemberExprContext*>(expr)) {
+            return IsConstantTarget(member->expr());
+        }
+        return false;
+    }
+
     // ---- statements ----
 
     // Returns `Type name = init` for let statements and for-loop initialisers.
-    std::string CheckLet(antlr4::ParserRuleContext* ctx, antlr4::Token* nameToken, P::TypeContext* type, P::ExprContext* init) {
+    std::string CheckLet(antlr4::ParserRuleContext* ctx, antlr4::Token* nameToken, P::TypeContext* type,
+                         P::ExprContext* init, bool constant = false) {
         const V value = Check(init);
         T result = value.t;
         if (value.t == T::Void || IsStatic(value.t)) {
@@ -660,22 +828,49 @@ private:
             }
             result = declared;
         }
-        Declare(nameToken->getText(), result, ctx);
-        return Cpp(result) + " " + nameToken->getText() + " = " + value.c;
+        Declare(nameToken->getText(), result, ctx, constant);
+        return std::string(constant ? "const " : "") + Cpp(result) + " " + nameToken->getText() + " = " + value.c;
     }
 
-    std::string CheckCondition(P::ExprContext* expr) {
+    V CheckConditionValue(P::ExprContext* expr) {
         const V v = Check(expr);
         if (v.t != T::Error && v.t != T::Bool) Report(expr, std::string("condition must be bool, got ") + Name(v.t));
-        return v.c;
+        return v;
+    }
+
+    std::string CheckCondition(P::ExprContext* expr) { return CheckConditionValue(expr).c; }
+
+    // Dead code is still analyzed so its errors are reported, but nothing is emitted for it.
+    template <class F>
+    void Discard(F&& analyze) {
+        std::string* saved = m_out;
+        std::string scratch;
+        m_out = &scratch;
+        analyze();
+        m_out = saved;
+    }
+
+    // Statements after return/break/continue in the same block can never run.
+    void EmitStatements(const std::vector<P::StmtContext*>& statements) {
+        bool unreachable = false;
+        for (auto* stmt : statements) {
+            if (unreachable) Discard([&] { CheckStmt(stmt); });
+            else CheckStmt(stmt);
+            if (dynamic_cast<P::ReturnStmtContext*>(stmt) || dynamic_cast<P::BreakStmtContext*>(stmt) ||
+                dynamic_cast<P::ContinueStmtContext*>(stmt)) {
+                unreachable = true;
+            }
+        }
     }
 
     void EmitScoped(P::StmtContext* stmt) {
         m_scopes.emplace_back();
+        m_constScopes.emplace_back();
         ++m_indent;
         CheckStmt(stmt);
         --m_indent;
         m_scopes.pop_back();
+        m_constScopes.pop_back();
     }
 
     // Each statement is validated as it is lowered, keeping diagnostics tied to original tokens.
@@ -683,37 +878,60 @@ private:
         if (auto* s = dynamic_cast<P::BlockStmtContext*>(stmt)) {
             Emit("{");
             m_scopes.emplace_back();
+            m_constScopes.emplace_back();
             ++m_indent;
-            for (auto* inner : s->block()->stmt()) CheckStmt(inner);
+            EmitStatements(s->block()->stmt());
             --m_indent;
             m_scopes.pop_back();
+            m_constScopes.pop_back();
             Emit("}");
         } else if (auto* s = dynamic_cast<P::LetStmtContext*>(stmt)) {
             Directive(s);
             Emit(CheckLet(s, s->name, s->type(), s->expr()) + ";");
+        } else if (auto* s = dynamic_cast<P::ConstStmtContext*>(stmt)) {
+            Directive(s);
+            Emit(CheckLet(s, s->name, s->type(), s->expr(), true) + ";");
         } else if (auto* s = dynamic_cast<P::IfStmtContext*>(stmt)) {
             Directive(s);
-            Emit("if (" + CheckCondition(s->expr()) + ") {");
+            const V cond = CheckConditionValue(s->expr());
             const auto branches = s->stmt();
-            EmitScoped(branches[0]);
-            if (branches.size() > 1) {
-                Emit("} else {");
-                EmitScoped(branches[1]);
+            if (cond.k && cond.k->t == T::Bool) {
+                // Only the branch the constant condition selects is emitted.
+                Emit("{");
+                for (size_t i = 0; i < branches.size(); ++i) {
+                    if ((i == 0) == cond.k->b) EmitScoped(branches[i]);
+                    else Discard([&] { EmitScoped(branches[i]); });
+                }
+                Emit("}");
+            } else {
+                Emit("if (" + cond.c + ") {");
+                EmitScoped(branches[0]);
+                if (branches.size() > 1) {
+                    Emit("} else {");
+                    EmitScoped(branches[1]);
+                }
+                Emit("}");
             }
-            Emit("}");
         } else if (auto* s = dynamic_cast<P::WhileStmtContext*>(stmt)) {
             Directive(s);
-            Emit("while (" + CheckCondition(s->expr()) + ") {");
+            const V cond = CheckConditionValue(s->expr());
             ++m_loopDepth;
-            EmitScoped(s->stmt());
+            if (cond.k && cond.k->t == T::Bool && !cond.k->b) {
+                Discard([&] { EmitScoped(s->stmt()); });
+            } else {
+                Emit("while (" + cond.c + ") {");
+                EmitScoped(s->stmt());
+                Emit("}");
+            }
             --m_loopDepth;
-            Emit("}");
         } else if (auto* s = dynamic_cast<P::ForStmtContext*>(stmt)) {
             m_scopes.emplace_back();
+            m_constScopes.emplace_back();
             std::string init, cond, step;
             if (auto* forInit = s->forInit()) {
                 init = forInit->assignment() ? ForAssignment(forInit->assignment())
-                                             : CheckLet(forInit, forInit->name, forInit->type(), forInit->expr());
+                                             : CheckLet(forInit, forInit->name, forInit->type(), forInit->expr(),
+                                                        forInit->CONST() != nullptr);
             }
             if (s->expr()) cond = CheckCondition(s->expr());
             if (s->assignment()) step = ForAssignment(s->assignment());
@@ -724,6 +942,7 @@ private:
             --m_loopDepth;
             Emit("}");
             m_scopes.pop_back();
+            m_constScopes.pop_back();
         } else if (auto* s = dynamic_cast<P::ReturnStmtContext*>(stmt)) {
             Directive(s);
             if (s->expr()) {
@@ -749,7 +968,7 @@ private:
         } else if (auto* s = dynamic_cast<P::ExprStmtContext*>(stmt)) {
             Directive(s);
             const V v = Check(s->expr());
-            if (!v.c.empty()) Emit(v.c + ";");
+            if (!v.c.empty() && !v.k) Emit(v.c + ";");
         }
     }
 
@@ -815,6 +1034,10 @@ private:
         const auto sides = assignment->expr();
         const V left = Check(sides[0]);
         const V right = Check(sides[1]);
+        if (IsConstantTarget(sides[0])) {
+            Report(assignment, "cannot assign to constant");
+            return false;
+        }
         if (!IsLvalue(sides[0])) {
             Report(assignment, "left side of assignment cannot be assigned to");
             return false;
@@ -882,6 +1105,12 @@ private:
         const std::string plain = "(" + l.c + " " + op + " " + r.c + ")";
         if (Numeric(l.t) && Numeric(r.t)) {
             const T result = (l.t == T::Float || r.t == T::Float) ? T::Float : T::Int;
+            if (l.k && r.k) {
+                if (auto folded = FoldArith(op, *l.k, *r.k)) return *folded;
+            }
+            if (!(op == "%" && result == T::Float)) {
+                if (auto reduced = ReduceStrength(op, l, r, result)) return *reduced;
+            }
             if (op == "%" && result == T::Float) return {result, "std::fmod(" + l.c + ", " + r.c + ")"};
             return {result, plain};
         }
@@ -919,9 +1148,14 @@ private:
             const V v = Check(e->expr());
             if (v.t == T::Error) return {};
             if (e->op->getType() == P::BANG) {
-                if (v.t == T::Bool) return {T::Bool, "(!" + v.c + ")"};
+                if (v.t == T::Bool) {
+                    if (v.k) return ConstV(BoolConst(!v.k->b));
+                    return {T::Bool, "(!" + v.c + ")"};
+                }
                 Report(e, std::string("'!' needs bool, got ") + Name(v.t));
             } else {
+                if (v.k && v.k->t == T::Int && InIntRange(-static_cast<long long>(v.k->i))) return ConstV(IntConst(-v.k->i));
+                if (v.k && v.k->t == T::Float) return ConstV(FloatConst(-v.k->f));
                 if (Numeric(v.t) || v.t == T::Vec3) return {v.t, "(-" + v.c + ")"};
                 Report(e, std::string("unary '-' needs a number or vec3, got ") + Name(v.t));
             }
@@ -941,6 +1175,8 @@ private:
             const V r = Check(s[1]);
             if (l.t != T::Error && r.t != T::Error && !(Numeric(l.t) && Numeric(r.t))) {
                 Report(e, "operator '" + e->op->getText() + "' needs numbers, got " + Name(l.t) + " and " + Name(r.t));
+            } else if (l.k && r.k) {
+                return ConstV(BoolConst(Compare(e->op->getText(), *l.k, *r.k)));
             }
             return {T::Bool, "(" + l.c + " " + e->op->getText() + " " + r.c + ")"};
         }
@@ -950,6 +1186,8 @@ private:
             const V r = Check(s[1]);
             if (l.t != T::Error && r.t != T::Error && !(Equatable(l.t, r.t))) {
                 Report(e, std::string("cannot compare ") + Name(l.t) + " with " + Name(r.t));
+            } else if (l.k && r.k) {
+                return ConstV(BoolConst(Compare(e->op->getText(), *l.k, *r.k)));
             }
             return {T::Bool, "(" + l.c + " " + e->op->getText() + " " + r.c + ")"};
         }
@@ -957,7 +1195,7 @@ private:
         if (auto* e = dynamic_cast<P::OrExprContext*>(expr)) return CheckLogic(e->expr(), e, "||");
         if (auto* e = dynamic_cast<P::TernaryExprContext*>(expr)) {
             const auto s = e->expr();
-            const std::string cond = CheckCondition(s[0]);
+            const V cond = CheckConditionValue(s[0]);
             const V a = Check(s[1]);
             const V b = Check(s[2]);
             if (a.t == T::Error || b.t == T::Error) return {};
@@ -970,30 +1208,50 @@ private:
                     return {};
                 }
             }
-            return {result, "(" + cond + " ? " + a.c + " : " + b.c + ")"};
+            if (cond.k && cond.k->t == T::Bool) {
+                const V& picked = cond.k->b ? a : b;
+                if (picked.t == result) return picked;
+                if (picked.k) return ConstV(FloatConst(picked.k->AsFloat()));
+                return {result, "static_cast<float>(" + picked.c + ")"};
+            }
+            return {result, "(" + cond.c + " ? " + a.c + " : " + b.c + ")"};
         }
         return {};
     }
 
+    // Short-circuit folding: a constant operand either decides the result or drops out of it.
     V CheckLogic(const std::vector<P::ExprContext*>& sides, antlr4::ParserRuleContext* ctx, const char* op) {
         const V l = Check(sides[0]);
         const V r = Check(sides[1]);
         if (l.t != T::Error && r.t != T::Error && (l.t != T::Bool || r.t != T::Bool)) {
             Report(ctx, std::string("operator '") + op + "' needs bool operands, got " + Name(l.t) + " and " + Name(r.t));
+        } else if (l.t == T::Bool && r.t == T::Bool) {
+            const bool isAnd = std::string(op) == "&&";
+            if (l.k) return l.k->b == isAnd ? r : ConstV(BoolConst(!isAnd));
+            if (r.k && r.k->b == isAnd) return l;
         }
         return {T::Bool, "(" + l.c + " " + op + " " + r.c + ")"};
     }
 
     V CheckPrimary(P::PrimaryContext* primary) {
-        if (auto* lit = dynamic_cast<P::IntLiteralContext*>(primary)) return {T::Int, lit->INT_LIT()->getText()};
-        if (auto* lit = dynamic_cast<P::FloatLiteralContext*>(primary)) return {T::Float, lit->FLOAT_LIT()->getText() + "f"};
+        if (auto* lit = dynamic_cast<P::IntLiteralContext*>(primary)) {
+            const long long value = std::strtoll(lit->INT_LIT()->getText().c_str(), nullptr, 10);
+            if (InIntRange(value)) return ConstV(IntConst(static_cast<int>(value)));
+            return {T::Int, lit->INT_LIT()->getText()};
+        }
+        if (auto* lit = dynamic_cast<P::FloatLiteralContext*>(primary)) {
+            const float value = std::strtof(lit->FLOAT_LIT()->getText().c_str(), nullptr);
+            if (std::isfinite(value)) return ConstV(FloatConst(value));
+            return {T::Float, lit->FLOAT_LIT()->getText() + "f"};
+        }
         if (auto* lit = dynamic_cast<P::StringLiteralContext*>(primary)) {
             return {T::String, "std::string(" + lit->STRING_LIT()->getText() + ")"};
         }
-        if (dynamic_cast<P::TrueLiteralContext*>(primary)) return {T::Bool, "true"};
-        if (dynamic_cast<P::FalseLiteralContext*>(primary)) return {T::Bool, "false"};
+        if (dynamic_cast<P::TrueLiteralContext*>(primary))         return ConstV(BoolConst(true));
+                if (dynamic_cast<P::FalseLiteralContext*>(primary)) return ConstV(BoolConst(false));
         if (auto* paren = dynamic_cast<P::ParenExprContext*>(primary)) {
             V inner = Check(paren->expr());
+            if (inner.k) return ConstV(*inner.k);
             inner.c = "(" + inner.c + ")";
             return inner;
         }
@@ -1033,6 +1291,8 @@ private:
         else Report(member, Name(base.t) + " has no member '" + name + "'");
         return {};
     }
+
+    static bool IsPrintableValue(T t) { return t == T::Int || t == T::Float || t == T::Bool; }
 
     // Checks argument count and types; on success returns the C++ argument list.
     bool ExpectArgs(const std::string& callee, const std::vector<T>& params, const std::vector<V>& args,
@@ -1079,6 +1339,9 @@ private:
             const V base = Check(member->expr());
             if (base.t == T::Error) return {};
             const std::string name = member->name->getText();
+            if (base.t == T::SDebug && (name == "print" || name == "log") && args.size() == 1 && IsPrintableValue(args[0].t)) {
+                return {T::Void, "anito::Debug::" + name + "(" + args[0].c + ")"};
+            }
             const Method* m = FindMethod(base.t, name);
             if (!m) {
                 Report(call, Name(base.t) + " has no method '" + name + "'");
@@ -1137,9 +1400,10 @@ private:
             ExpectArgs(name, {T::Float, T::Float}, args, call);
             return {T::Float, std::string(name == "min" ? "std::fmin(" : "std::fmax(") + Join(args, true) + ")"};
         }
-        if (name == "log") {
+        if (name == "log" || name == "print") {
+            if (args.size() == 1 && IsPrintableValue(args[0].t)) return {T::Void, "anito::Debug::" + name + "(" + args[0].c + ")"};
             ExpectArgs(name, {T::String}, args, call);
-            return {T::Void, "anito::Debug::log(" + Join(args, false) + ")"};
+            return {T::Void, "anito::Debug::" + name + "(" + Join(args, false) + ")"};
         }
 
         T local = T::Error;
@@ -1176,9 +1440,12 @@ private:
     std::string* m_out = nullptr;
     std::map<std::string, T> m_fields;
     std::map<std::string, MethodSig> m_methods;
+    std::string m_className;
     std::set<std::string> m_refFields;
     int m_tmp = 0;
     std::vector<std::map<std::string, T>> m_scopes;
+    std::vector<std::set<std::string>> m_constScopes;
+    std::set<std::string> m_constFields;
     T m_ret = T::Void;
     int m_loopDepth = 0;
     int m_quiet = 0;

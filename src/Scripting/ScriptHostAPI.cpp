@@ -35,7 +35,7 @@ void SetFixedDelta(float deltaTime) {
 namespace ScriptHost::Bindings {
 
 void Log(const char* message) {
-    std::cerr << "[Script] " << (message ? message : "") << std::endl;
+    std::cout << "[Script] " << (message ? message : "") << std::endl;
 }
 
 } // namespace ScriptHost::Bindings

@@ -18,7 +18,9 @@
 #include "Panels/ProfilerPanel.hpp"
 #include "Panels/FileExplorerPanel.hpp"
 #include "Panels/ScriptEditorPanel.hpp"
+#include "Panels/AnimationEditorPanel.hpp"
 #include "Panels/FileOpeners/ScriptFileOpener.hpp"
+#include "Panels/FileOpeners/AnimationFileOpener.hpp"
 #include "Panels/InspectorPanel/InspectorPanel.hpp"
 
 #include "Panels/InspectorPanel/Components/TransformUI.hpp"
@@ -31,6 +33,7 @@
 #include "Panels/InspectorPanel/Components/SubMeshUI.hpp"
 #include "Panels/InspectorPanel/Components/AudioSourceUI.hpp"
 #include "Panels/InspectorPanel/Components/ParticleSystemUI.hpp"
+#include "Panels/InspectorPanel/Components/AnimationComponentUI.hpp"
 
 #include "Panels/ViewportPanel/EditorPanel.hpp"
 #include "Panels/ViewportPanel/GamePanel.hpp"
@@ -59,6 +62,9 @@ namespace Diligent {
         {
             m_Panels.push_back(std::move(panel));
         }
+
+        BasePanel* GetPanel(const std::string& name);
+        bool OpenPanel(const std::string& name);
 
         bool IsInitialized() const { return m_pImGuiRenderer != nullptr; }
 
@@ -122,12 +128,7 @@ namespace Diligent {
                             float thickness) const;
 
         // Brings the Game panel to the front and gives it input focus (e.g. when Play starts).
-        void RequestGameViewportFocus() { m_GameViewportFocusRequested = true; }
-        bool ConsumeGameViewportFocusRequest() {
-            bool requested = m_GameViewportFocusRequested;
-            m_GameViewportFocusRequested = false;
-            return requested;
-        }
+        void RequestGameViewportFocus();
 
     private:
         GUIManager() = default;
@@ -142,6 +143,7 @@ namespace Diligent {
         HierarchyPanel* m_pHierarchyPanel = nullptr;
         FileExplorerPanel* m_pFileExplorerPanel = nullptr;
         ScriptEditorPanel* m_pScriptEditorPanel = nullptr;
+        AnimationEditorPanel* m_pAnimationEditorPanel = nullptr;
         GamePanel* m_pGamePanel = nullptr;
         EditorPanel* m_pEditorPanel = nullptr;
         std::vector<FileExplorerPanel::Opener> m_FileOpeners;
@@ -169,7 +171,6 @@ namespace Diligent {
         ImVec2 m_GameViewportSize = { 0, 0 };
         bool m_IsGameViewportHovered = false;
         bool m_IsGameViewportFocused = false;
-        bool m_GameViewportFocusRequested = false;
         bool m_FrameStarted = false;
 
         void GetScriptViewport(ImVec2& pos, ImVec2& size) const;
