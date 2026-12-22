@@ -191,7 +191,7 @@ void ModelManager::RequestTexture(const std::string& cacheKey, const std::string
 
     // The decoding runs on a job thread; the texture is made on the main thread, while it waits for something or
     // once per frame (AssetJobLoader)
-    m_TextureRequests.emplace(cacheKey, AssetJobLoader::GetInstance().Load("texture " + label, std::move(decode),
+    m_TextureRequests.emplace(cacheKey, AssetJobLoader::GetInstance().Load(ASSETTYPE_TEXTURE, label, std::move(decode),
         [this, cacheKey](DecodedTexture&& decoded) { CommitTexture(std::move(decoded), cacheKey); }));
 }
 
@@ -558,7 +558,7 @@ void ModelManager::RequestMaterialTextures(const aiScene* pScene, const std::str
     }
 }
 
-ModelManager::PreparedModel ModelManager::PrepareModel(const std::string& filepath, bool requestTextures) {
+PreparedModel ModelManager::Prepare(const std::string& filepath, PrepareMode mode) {
     PreparedModel prepared;
     const std::filesystem::path modelFilePath(filepath);
     prepared.fullPath = modelFilePath.string();
@@ -577,8 +577,7 @@ ModelManager::PreparedModel ModelManager::PrepareModel(const std::string& filepa
     const aiScene* pScene = prepared.importer->ReadFile(prepared.fullPath, importFlags);
 
     if (!pScene || pScene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !pScene->mRootNode) {
-        prepared.error = prepared.importer->GetErrorString();
-        return prepared;
+        throw std::runtime_error(std::string("Assimp error: ") + prepared.importer->GetErrorString());
     }
     prepared.scene = pScene;
 
@@ -588,7 +587,7 @@ ModelManager::PreparedModel ModelManager::PrepareModel(const std::string& filepa
     }
 
     // Before the rest of the work, so the textures are being decoded meanwhile
-    if (requestTextures) {
+    if (mode == PrepareMode::Background) {
         RequestMaterialTextures(pScene, prepared.fullPath, prepared.modelDir);
     }
 
@@ -608,53 +607,9 @@ ModelManager::PreparedModel ModelManager::PrepareModel(const std::string& filepa
     return prepared;
 }
 
-void ModelManager::PrefetchModel(const std::string& filepath) {
-    if (m_ModelCache.count(filepath) != 0 || m_PrefetchedModels.count(filepath) != 0) {
-        return;
-    }
-
-    const std::string name = "model " + std::filesystem::path(filepath).filename().string();
-    m_PrefetchedModels.emplace(filepath, AssetJobLoader::GetInstance().Load(name,
-        [this, filepath] { return PrepareModel(filepath, /*requestTextures*/ true); }));
-}
-
-ModelManager::PreparedModel ModelManager::TakePreparedModel(const std::string& filepath) {
-    const auto it = m_PrefetchedModels.find(filepath);
-    if (it == m_PrefetchedModels.end()) {
-        return PrepareModel(filepath, /*requestTextures*/ false);
-    }
-
-    AssetJobLoader::Ticket<PreparedModel> ticket = it->second;
-    m_PrefetchedModels.erase(it);
-
-    // Waits if it is not done, committing the textures that are ready meanwhile
-    try {
-        return ticket.Take();
-    }
-    catch (const std::exception& exception) {
-        PreparedModel failed;
-        failed.error = exception.what();
-        return failed;
-    }
-}
-
-Model* ModelManager::LoadModel(const std::string& filepath) {
+std::unique_ptr<Model> ModelManager::Commit(const std::string& filepath, PreparedModel&& prepared) {
     if (!m_pDevice) {
-        std::cerr << "ModelManager not initialized with RenderDevice!" << std::endl;
-        return nullptr;
-    }
-
-    // Check cache
-    auto it = m_ModelCache.find(filepath);
-    if (it != m_ModelCache.end()) {
-        return it->second.get();
-    }
-
-    // The file read and the meshes converted: on a job thread already if the model was prefetched, else right here
-    PreparedModel prepared = TakePreparedModel(filepath);
-    if (!prepared.scene || !prepared.model) {
-        std::cerr << "Assimp error: " << prepared.error << std::endl;
-        return nullptr;
+        throw std::runtime_error("ModelManager not initialized with RenderDevice");
     }
     Model* pModel = prepared.model.get();
 
@@ -667,10 +622,7 @@ Model* ModelManager::LoadModel(const std::string& filepath) {
         BuildBLAS(pModel);
     }
 
-    // Optimized cache insertion
-    m_ModelCache.emplace(filepath, std::move(prepared.model));
-
-    return pModel;
+    return std::move(prepared.model);
 }
 
 void ModelManager::ProcessMaterials(const aiScene* pScene, Model* pModel, const std::string& modelDir, const std::string& modelPath) {
@@ -1058,12 +1010,11 @@ void ModelManager::BuildBLAS(Model* pModel) {
 }
 
 void ModelManager::ClearCache() {
-    m_PrefetchedModels.clear();
+    ClearLoaded();
     {
         std::lock_guard lock(m_TextureRequestMutex);
         m_TextureRequests.clear();
     }
-    m_ModelCache.clear();
     m_TextureCache.clear();
     m_ScenePool.Clear();
 }

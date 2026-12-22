@@ -119,12 +119,12 @@ namespace gbe {
         }
 
         // Phase 3: Load registered assets
-        static void LoadAssetsFromDirectory(const fs::path& directory, std::function<bool()> isAsyncPending = nullptr) {
+        static void LoadAssetsFromDirectory(const fs::path& directory) {
             if (!fs::exists(directory) || !fs::is_directory(directory)) return;
 
             auto filepaths = GetAllFilepaths(directory);
             PrefetchFiles(filepaths);
-            std::vector<std::pair<CategoryConfig, fs::path>> deferredLoads;
+            std::vector<std::pair<const CategoryConfig*, fs::path>> deferredLoads;
 
             // How many there are to load, so each line can say how far it has got
             const std::size_t total = CountLoads(filepaths);
@@ -133,43 +133,20 @@ namespace gbe {
                 std::cout << "[BATCHLOADER] " << total << " asset" << (total == 1 ? "" : "s") << " to load from " << directory << std::endl;
             }
 
+            auto load = [&](const CategoryConfig& cat, const fs::path& filepath) {
+                const fs::path metaPath = BuildMetaPath(filepath, cat);
+                std::cout << "[BATCHLOADER] Loading " << ++started << "/" << total << ": " << metaPath << std::endl;
+                cat.loader(filepath, metaPath);
+            };
+
             for (const auto& filepath : filepaths) {
-                std::string filename = filepath.filename().string();
-
                 for (const auto& cat : GetInstance().m_categories) {
-
-                    std::string ext = filepath.extension().string();
-                    bool matchesExt = std::any_of(cat.sourceExtensions.begin(), cat.sourceExtensions.end(),
-                        [&ext](const std::string& validExt) {
-                            return EqualIgnoreCase(ext, validExt);
-                        });
-
-                    if (matchesExt) {
-                        if (cat.isDeferred) {
-                            deferredLoads.push_back({ cat, filepath });
-                        }
-                        else {
-                            fs::path metaPath = BuildMetaPath(filepath, cat);
-                            if (cat.loader) {
-                                std::cout << "[BATCHLOADER] Loading " << ++started << "/" << total << ": " << metaPath << std::endl;
-                                cat.loader(filepath, metaPath);
-                            }
-                        }
-                    }
+                    if (!cat.loader || !Matches(filepath, cat)) continue;
+                    if (cat.isDeferred) deferredLoads.push_back({ &cat, filepath });
+                    else load(cat, filepath);
                 }
             }
-
-            for (const auto& [cat, filepath] : deferredLoads) {
-                fs::path metaPath = BuildMetaPath(filepath, cat);
-                if (cat.loader) {
-                    std::cout << "[BATCHLOADER] Loading " << ++started << "/" << total << ": " << metaPath << std::endl;
-                    cat.loader(filepath, metaPath);
-                }
-            }
-
-            if (isAsyncPending) {
-                while (isAsyncPending()) {}
-            }
+            for (const auto& [cat, filepath] : deferredLoads) load(*cat, filepath);
         }
 
         static void ReloadDirectory(const fs::path& directory)
@@ -211,12 +188,8 @@ namespace gbe {
         static std::size_t CountLoads(const std::vector<fs::path>& filepaths) {
             std::size_t count = 0;
             for (const auto& filepath : filepaths) {
-                const std::string ext = filepath.extension().string();
                 for (const auto& cat : GetInstance().m_categories) {
-                    if (!cat.loader) continue;
-                    const bool matchesExt = std::any_of(cat.sourceExtensions.begin(), cat.sourceExtensions.end(),
-                        [&ext](const std::string& validExt) { return EqualIgnoreCase(ext, validExt); });
-                    if (matchesExt) ++count;
+                    if (cat.loader && Matches(filepath, cat)) ++count;
                 }
             }
             return count;
@@ -224,14 +197,17 @@ namespace gbe {
 
         static void PrefetchFiles(const std::vector<fs::path>& filepaths) {
             for (const auto& filepath : filepaths) {
-                const std::string ext = filepath.extension().string();
                 for (const auto& cat : GetInstance().m_categories) {
-                    if (!cat.prefetch) continue;
-                    const bool matchesExt = std::any_of(cat.sourceExtensions.begin(), cat.sourceExtensions.end(),
-                        [&ext](const std::string& validExt) { return EqualIgnoreCase(ext, validExt); });
-                    if (matchesExt) cat.prefetch(filepath);
+                    if (cat.prefetch && Matches(filepath, cat)) cat.prefetch(filepath);
                 }
             }
+        }
+
+        // Is this one of the category's files? Extensions are compared ignoring case.
+        static bool Matches(const fs::path& filepath, const CategoryConfig& cat) {
+            const std::string ext = filepath.extension().string();
+            return std::any_of(cat.sourceExtensions.begin(), cat.sourceExtensions.end(),
+                [&ext](const std::string& validExt) { return EqualIgnoreCase(ext, validExt); });
         }
 
         static fs::path BuildMetaPath(const fs::path& sourcePath, const CategoryConfig& cat) {

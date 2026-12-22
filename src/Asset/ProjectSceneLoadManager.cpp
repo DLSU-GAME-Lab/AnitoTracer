@@ -50,13 +50,6 @@ namespace {
 		explicit DepthGuard(int& value) : depth(value) { ++depth; }
 		~DepthGuard() { --depth; }
 	};
-
-	bool OnMainThread()
-	{
-		// Before Initialize and after Shutdown there is no other thread
-		const ThreadManager& threads = ThreadManager::GetInstance();
-		return !threads.IsInitialized() || threads.IsMainThread();
-	}
 }
 
 // What the job thread read
@@ -92,7 +85,7 @@ ProjectSceneLoadManager& ProjectSceneLoadManager::GetInstance()
 
 bool ProjectSceneLoadManager::CheckMainThread(const char* what) const
 {
-	if (OnMainThread()) return true;
+	if (ThreadManager::GetInstance().IsMainThread()) return true;
 	std::cerr << "[Loading] ProjectSceneLoadManager::" << what << " is for the main thread only" << std::endl;
 	return false;
 }
@@ -171,7 +164,7 @@ ProjectSceneLoadManager::RequestId ProjectSceneLoadManager::BeginLoad(bool isPro
 
 	// The commit only hands the result to the request: applying it is the main thread's own business, outside any commit
 	request->ticket = AssetJobLoader::GetInstance().Load(
-		std::string(isProject ? "read project " : "read scene ") + path.filename().string(),
+		isProject ? "project file" : "scene file", path.string(),
 		[isProject, path] { return ReadFiles(isProject, path); },
 		[id](ReadResult&& result) { ProjectSceneLoadManager::GetInstance().OnRead(id, std::move(result)); });
 	return id;
@@ -241,7 +234,7 @@ bool ProjectSceneLoadManager::WaitAll()
 
 std::size_t ProjectSceneLoadManager::Pump()
 {
-	if (m_Queue.empty() || m_ApplyDepth > 0 || !OnMainThread()) return 0;
+	if (m_Queue.empty() || m_ApplyDepth > 0 || !ThreadManager::GetInstance().IsMainThread()) return 0;
 
 	Request& front = *m_Queue.front();
 	if (!front.ready && front.ticket.IsValid()) {

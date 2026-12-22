@@ -22,11 +22,12 @@ struct ThreadEventArgs : public gbe::EventArgs {
 // EVENT_JOB_COMPLETED, EVENT_JOB_FAILED
 struct JobEventArgs : public gbe::EventArgs {
     std::string jobName;
-    std::string threadName; // the thread that ran the job
+    std::string threadName; // the thread that ran the job; "(caller)" if it ran where it was submitted, "(main thread)" for posted work
     std::string error;      // EVENT_JOB_FAILED only
+    double seconds;         // how long the job ran (0 for posted work and QueueThread items)
 
-    JobEventArgs(std::string job, std::string thread, std::string errorMessage = {})
-        : jobName(std::move(job)), threadName(std::move(thread)), error(std::move(errorMessage)) {
+    JobEventArgs(std::string job, std::string thread, std::string errorMessage = {}, double runSeconds = 0.0)
+        : jobName(std::move(job)), threadName(std::move(thread)), error(std::move(errorMessage)), seconds(runSeconds) {
     }
 };
 

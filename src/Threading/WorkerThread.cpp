@@ -1,7 +1,6 @@
 #include "WorkerThread.hpp"
 
 #include <condition_variable>
-#include <iostream>
 #include <memory>
 #include <mutex>
 #include <system_error>
@@ -18,9 +17,6 @@
 #include "ThreadManager.hpp"
 
 namespace {
-    // The worker whose thread is executing, so a worker that stops itself doesn't wait for itself
-    thread_local const WorkerThread* t_CurrentWorker = nullptr;
-
     void NameCurrentThread(const std::string& name)
     {
 #ifdef _WIN32
@@ -37,19 +33,8 @@ WorkerThread::WorkerThread(std::string name)
 {
 }
 
-WorkerThread::~WorkerThread()
-{
-    if (m_Running) {
-        std::cerr << "[Threading] '" << m_Name << "' destroyed while running; its destructor must call Stop()" << std::endl;
-    }
-    Stop();
-}
-
 bool WorkerThread::Start()
 {
-    if (m_Running) return false;
-    if (m_Thread.joinable()) m_Thread.join(); // an earlier run that has returned
-
     m_Running = true;
     // Queued before the thread exists, so it is delivered before anything the thread raises
     ThreadManager::GetInstance().QueueEvent(EVENT_THREAD_STARTED, std::make_unique<ThreadEventArgs>(m_Name));
@@ -64,15 +49,10 @@ bool WorkerThread::Start()
     return true;
 }
 
-void WorkerThread::RequestStop()
-{
-    m_Thread.request_stop();
-}
-
 void WorkerThread::Stop()
 {
     RequestStop();
-    if (t_CurrentWorker != this && m_Thread.joinable()) m_Thread.join();
+    if (m_Thread.joinable()) m_Thread.join();
 }
 
 bool WorkerThread::SleepFor(std::stop_token stopToken, std::chrono::milliseconds duration)
@@ -86,7 +66,6 @@ bool WorkerThread::SleepFor(std::stop_token stopToken, std::chrono::milliseconds
 
 void WorkerThread::ThreadMain(std::stop_token stopToken)
 {
-    t_CurrentWorker = this;
     NameCurrentThread(m_Name);
 
     try {

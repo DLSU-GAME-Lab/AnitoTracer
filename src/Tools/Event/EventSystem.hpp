@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <iostream>
 #include <string>
 #include <unordered_map>
@@ -24,10 +25,18 @@ namespace gbe {
         using SubscriptionID = uint64_t;
         using EventCallback = std::function<void(const std::unique_ptr<EventArgs>&)>;
 
-        // Global static dispatch method - callable from anywhere
+        // Global static dispatch method - callable from anywhere, on any thread.
+        // On the main thread the subscribers have run when it returns. On any other thread the event is queued and they run
+        // on the main thread, once per frame (ThreadManager installs the router that does this).
         static void DispatchTo(const std::string& eventName, std::unique_ptr<EventArgs> args) {
+            const DispatchRouter router = router_.load();
+            if (router && router(eventName, args)) return;
             Instance().DispatchInternal(eventName, std::move(args));
         }
+
+        // Sees every event before it is dispatched. Returns true if it took the event (and its args) to deliver it another way.
+        using DispatchRouter = bool (*)(const std::string& eventName, std::unique_ptr<EventArgs>& args);
+        static void SetDispatchRouter(DispatchRouter router) { router_ = router; }
 
         static EventSystem& Instance() {
             static EventSystem* instance = new EventSystem();
@@ -104,6 +113,8 @@ namespace gbe {
                 }
             }
         }
+
+        inline static std::atomic<DispatchRouter> router_{ nullptr };
 
         std::mutex mutex_;
         SubscriptionID nextID_ = 0;

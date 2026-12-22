@@ -1,6 +1,7 @@
 #include "ThreadManager.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <iostream>
 
 namespace {
@@ -11,6 +12,32 @@ namespace {
 
     // Set while this thread is inside a job, on a job thread or not
     thread_local bool t_InJob = false;
+
+    // Runs work. False if it threw, with what it said in error.
+    template <typename Work>
+    bool Attempt(Work&& work, std::string& error)
+    {
+        try {
+            work();
+            return true;
+        }
+        catch (const std::exception& exception) {
+            error = exception.what();
+        }
+        catch (...) {
+            error = "unknown error";
+        }
+        return false;
+    }
+
+    // EventSystem::DispatchTo asks this first: an event from another thread is queued instead of dispatched there
+    bool QueueIfNotOnMainThread(const std::string& eventName, std::unique_ptr<gbe::EventArgs>& args)
+    {
+        ThreadManager& threads = ThreadManager::GetInstance();
+        if (threads.IsMainThread()) return false;
+        threads.QueueEvent(eventName, std::move(args));
+        return true;
+    }
 }
 
 class ThreadManager::JobWorker final : public WorkerThread {
@@ -18,8 +45,6 @@ public:
     JobWorker(ThreadManager& manager, std::string name)
         : WorkerThread(std::move(name)), m_Manager(manager) {
     }
-
-    ~JobWorker() override { Stop(); }
 
 protected:
     void Run(std::stop_token stopToken) override
@@ -29,6 +54,23 @@ protected:
 
 private:
     ThreadManager& m_Manager;
+};
+
+// What StartThread makes
+class ThreadManager::FunctionThread final : public WorkerThread {
+public:
+    FunctionThread(std::uint64_t id, std::string name, std::function<void(std::stop_token)> body)
+        : WorkerThread(std::move(name)), m_Id(id), m_Body(std::move(body)) {
+    }
+
+    std::uint64_t GetId() const { return m_Id; }
+
+protected:
+    void Run(std::stop_token stopToken) override { m_Body(std::move(stopToken)); }
+
+private:
+    const std::uint64_t m_Id;
+    std::function<void(std::stop_token)> m_Body;
 };
 
 ThreadManager& ThreadManager::GetInstance()
@@ -54,6 +96,7 @@ void ThreadManager::Initialize(unsigned int jobThreadCount)
 {
     if (m_Initialized) return;
     m_MainThreadId = std::this_thread::get_id();
+    gbe::EventSystem::SetDispatchRouter(&QueueIfNotOnMainThread);
 
     if (jobThreadCount == 0) {
         const unsigned int processors = std::thread::hardware_concurrency(); // 0 if unknown
@@ -106,7 +149,8 @@ void ThreadManager::StopAllThreads()
         m_AcceptingJobs = false;
     }
 
-    // Own workers first, newest first: they may be feeding the job threads
+    // Own workers first, newest first: they may be feeding the job threads. All are asked before any is waited for.
+    for (auto& worker : m_Workers) worker->RequestStop();
     for (auto worker = m_Workers.rbegin(); worker != m_Workers.rend(); ++worker) {
         (*worker)->Stop();
     }
@@ -116,6 +160,7 @@ void ThreadManager::StopAllThreads()
 
     m_Workers.clear();
     m_JobThreads.clear();
+    gbe::EventSystem::SetDispatchRouter(nullptr);
 }
 
 void ThreadManager::Enqueue(Job job)
@@ -154,24 +199,15 @@ void ThreadManager::Execute(Job& job, const std::string& threadName)
     const bool wasInJob = t_InJob; // a job that runs on its caller may be inside another job
     t_InJob = true;
 
-    bool failed = false;
+    const auto begin = std::chrono::steady_clock::now();
     std::string error;
-    try {
-        job.work();
-    }
-    catch (const std::exception& exception) {
-        failed = true;
-        error = exception.what();
-    }
-    catch (...) {
-        failed = true;
-        error = "unknown error";
-    }
+    const bool failed = !Attempt(job.work, error);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
     job.work = nullptr; // let go of what it captured before the job counts as finished
     t_InJob = wasInJob;
 
     QueueEvent(failed ? EVENT_JOB_FAILED : EVENT_JOB_COMPLETED,
-        std::make_unique<JobEventArgs>(job.name, threadName, std::move(error)));
+        std::make_unique<JobEventArgs>(job.name, threadName, std::move(error), seconds));
 
     std::lock_guard lock(m_JobMutex);
     ++(failed ? m_FailedSinceIdle : m_CompletedSinceIdle);
@@ -206,6 +242,12 @@ bool ThreadManager::AdoptWorker(std::unique_ptr<WorkerThread> worker)
         std::cerr << "[Threading] '" << worker->GetName() << "' not created: needs an initialized ThreadManager and the main thread" << std::endl;
         return false;
     }
+
+    // Threads from StartThread that have ended go now: nobody holds a pointer to them, and their names are free again
+    std::erase_if(m_Workers, [](const std::unique_ptr<WorkerThread>& other) {
+        return !other->IsRunning() && dynamic_cast<const FunctionThread*>(other.get()) != nullptr;
+    });
+
     if (FindWorker(worker->GetName())) {
         std::cerr << "[Threading] '" << worker->GetName() << "' not created: the name is taken" << std::endl;
         return false;
@@ -214,6 +256,22 @@ bool ThreadManager::AdoptWorker(std::unique_ptr<WorkerThread> worker)
 
     m_Workers.push_back(std::move(worker));
     return true;
+}
+
+bool ThreadManager::LaunchThread(std::uint64_t id, std::string name, std::function<void(std::stop_token)> body)
+{
+    return AdoptWorker(std::make_unique<FunctionThread>(id, std::move(name), std::move(body)));
+}
+
+void ThreadManager::RemoveThread(std::uint64_t id)
+{
+    // Its work is done, so this waits for no more than the thread's last few instructions
+    std::erase_if(m_Workers, [id](const std::unique_ptr<WorkerThread>& worker) {
+        const auto* thread = dynamic_cast<const FunctionThread*>(worker.get());
+        if (!thread || thread->GetId() != id) return false;
+        worker->Stop();
+        return true;
+    });
 }
 
 WorkerThread* ThreadManager::FindWorker(const std::string& name) const
@@ -237,23 +295,23 @@ bool ThreadManager::DestroyWorker(const std::string& name)
     return true;
 }
 
-void ThreadManager::PostToMainThread(std::function<void()> work)
+void ThreadManager::PostToMainThread(std::string name, std::function<void()> work)
 {
     if (!work) return;
 
     std::lock_guard lock(m_MainMutex);
-    m_MainQueue.push_back({ std::move(work), {}, nullptr });
+    m_MainQueue.push_back({ std::move(name), std::move(work), nullptr });
 }
 
 void ThreadManager::QueueEvent(std::string eventName, std::unique_ptr<gbe::EventArgs> args)
 {
     std::lock_guard lock(m_MainMutex);
-    m_MainQueue.push_back({ nullptr, std::move(eventName), std::move(args) });
+    m_MainQueue.push_back({ std::move(eventName), nullptr, std::move(args) });
 }
 
 std::size_t ThreadManager::PumpMainThread()
 {
-    if (m_MainThreadId != std::thread::id{} && !IsMainThread()) {
+    if (!IsMainThread()) {
         std::cerr << "[Threading] PumpMainThread ignored: not on the main thread" << std::endl;
         return 0;
     }
@@ -264,9 +322,19 @@ std::size_t ThreadManager::PumpMainThread()
         items.swap(m_MainQueue);
     }
 
+    // One that throws must not take the rest of the queue with it
     for (auto& item : items) {
-        if (item.work) item.work();
-        else gbe::EventSystem::DispatchTo(item.eventName, std::move(item.args));
+        std::string error;
+        if (item.work) {
+            if (!Attempt(item.work, error)) {
+                QueueEvent(EVENT_JOB_FAILED, std::make_unique<JobEventArgs>(item.name, "(main thread)", std::move(error)));
+            }
+            item.work = nullptr;
+        }
+        else if (!Attempt([&item] { gbe::EventSystem::DispatchTo(item.name, std::move(item.args)); }, error)) {
+            // Not an event: whoever listens to it may be the one that threw
+            std::cerr << "[Threading] A subscriber of " << item.name << " threw: " << error << std::endl;
+        }
     }
     return items.size();
 }

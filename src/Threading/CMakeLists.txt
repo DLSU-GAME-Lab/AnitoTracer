@@ -5,6 +5,9 @@ set(CUR_TARGET_NAME anito_${CUR_TARGET_SUBLIBNAME})
 set(${CUR_TARGET_NAME}_src
 	AssetJobLoader.cpp
 	AssetJobLoader.hpp
+	AsyncAssetLoader.hpp
+	QueueThread.hpp
+	readme.md
 	ThreadManager.cpp
 	ThreadManager.hpp
 	WorkerThread.cpp
@@ -24,4 +27,5 @@ target_include_directories(${CUR_TARGET_NAME}
 target_link_libraries(${CUR_TARGET_NAME}
 	PUBLIC
 	gbe::event
+	gbe::asset
 )

@@ -7,15 +7,16 @@
 #include "EventSystem.hpp"
 
 // Payloads of the asset loading events in EventDefines.hpp.
-// AssetJobLoader raises them from whichever thread it happens on and delivers them on the main thread.
+// AssetJobLoader and AsyncAssetLoader raise them from whichever thread it happens on and deliver them on the main thread.
 
-// EVENT_ASSET_LOAD_FAILED
+// EVENT_ASSET_LOAD_COMPLETED, EVENT_ASSET_LOAD_FAILED
 struct AssetLoadEventArgs : public gbe::EventArgs {
-    std::string assetName; // the name the load was given
-    std::string error;
+    std::string assetType; // ASSETTYPE_MODEL, ASSETTYPE_TEXTURE, ..., or what the load was called ("scene file")
+    std::string assetName; // the name the load was given: its path, as a rule
+    std::string error;     // EVENT_ASSET_LOAD_FAILED only
 
-    AssetLoadEventArgs(std::string name, std::string errorMessage)
-        : assetName(std::move(name)), error(std::move(errorMessage)) {
+    AssetLoadEventArgs(std::string type, std::string name, std::string errorMessage = {})
+        : assetType(std::move(type)), assetName(std::move(name)), error(std::move(errorMessage)) {
     }
 };
 

@@ -661,7 +661,7 @@ void AnitoTracer_App::HandleJobFailed(const JobEventArgs* args)
 
 void AnitoTracer_App::HandleAssetLoadFailed(const AssetLoadEventArgs* args)
 {
-    std::cerr << "[Assets] Loading '" << args->assetName << "' failed: " << args->error << std::endl;
+    std::cerr << "[Assets] Loading " << args->assetType << " '" << args->assetName << "' failed: " << args->error << std::endl;
 }
 
 void AnitoTracer_App::HandleFileLoadFailed(const FileLoadEventArgs* args)

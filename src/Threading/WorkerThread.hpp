@@ -6,49 +6,50 @@
 #include <string>
 #include <thread>
 
-// Base class for a thread with its own long-running work. Derive, implement Run, and return from Run
-// once the stop token asks for it.
+// Base class for a kind of thread the engine doesn't have yet: one with its own long-running work and its own members.
+// Derive, implement Run, and return from Run once the stop token asks for it.
 //
 //     class FileWatcher : public WorkerThread {
 //     public:
-//         FileWatcher() : WorkerThread("FileWatcher") {}
-//         ~FileWatcher() override { Stop(); }   // required, see ~WorkerThread
+//         explicit FileWatcher(std::filesystem::path folder) : WorkerThread("File watcher"), m_Folder(std::move(folder)) {}
 //     protected:
 //         void Run(std::stop_token stopToken) override {
-//             while (!SleepFor(stopToken, std::chrono::seconds(1))) { Scan(); }
+//             while (!SleepFor(stopToken, std::chrono::seconds(1))) { Scan(m_Folder); }
 //         }
 //     };
 //
-//     ThreadManager::GetInstance().CreateWorker<FileWatcher>();
+//     FileWatcher* watcher = ThreadManager::GetInstance().CreateWorker<FileWatcher>("Assets");
 //
-// One-off work doesn't need a class: use ThreadManager::Submit.
-// Start, RequestStop, Stop and the destructor belong to the thread that owns the object.
+// Only ThreadManager starts, stops and deletes one, always in that order, so a derived class needs no destructor of its
+// own to be safe. Many threads don't need a class at all: see readme.md for ThreadManager::Submit, StartThread and
+// QueueThread.
 class WorkerThread {
 public:
-    explicit WorkerThread(std::string name);
-    // A derived class must call Stop() in its own destructor: by the time this one runs its members are gone,
-    // while Run may still be using them.
-    virtual ~WorkerThread();
+    virtual ~WorkerThread() = default;
 
     WorkerThread(const WorkerThread&) = delete;
     WorkerThread& operator=(const WorkerThread&) = delete;
 
-    bool Start();       // false if it is already running or the thread could not be created
-    void RequestStop(); // asks Run to return, without waiting
-    void Stop();        // asks, then waits until Run has returned
-
+    void RequestStop() { m_Thread.request_stop(); } // asks Run to return, without waiting. ThreadManager::DestroyWorker waits
     bool IsRunning() const { return m_Running; }
     const std::string& GetName() const { return m_Name; } // also the name shown in the debugger
-
-protected:
-    // The thread's body. An exception that leaves it ends the thread and raises EVENT_THREAD_FAILED.
-    // To wait for something, wait on a std::condition_variable_any with the stop token, so Stop can wake it.
-    virtual void Run(std::stop_token stopToken) = 0;
 
     // Waits for the given time, or less if a stop is requested. True means: stop.
     static bool SleepFor(std::stop_token stopToken, std::chrono::milliseconds duration);
 
+protected:
+    explicit WorkerThread(std::string name);
+
+    // The thread's body. An exception that leaves it ends the thread and raises EVENT_THREAD_FAILED.
+    // To wait for something, wait on a std::condition_variable_any with the stop token, so a stop can wake it.
+    virtual void Run(std::stop_token stopToken) = 0;
+
 private:
+    friend class ThreadManager;
+
+    bool Start(); // false if the thread could not be created
+    void Stop();  // asks, then waits until Run has returned
+
     void ThreadMain(std::stop_token stopToken);
     void ReportFailure(const std::string& error);
 

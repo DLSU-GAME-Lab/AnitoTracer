@@ -16,9 +16,13 @@
 #include <variant>
 #include <vector>
 
+#include "Args/AssetLoadEventArgs.hpp"
 #include "ThreadManager.hpp"
 
-// Loads assets on the job threads without making the engine wait for each one in turn.
+// Loads assets on the job threads without making the engine wait for each one in turn. This is the machinery: a new kind
+// of asset usually derives from AsyncAssetLoader, which uses it (see readme.md). Use it directly for data that is part of
+// another asset (a model's textures) or that is no asset at all (a scene file).
+//
 // Every load has two halves:
 //
 //   prepare  runs on a job thread. Everything slow and thread safe goes here: reading the file, decoding it,
@@ -30,14 +34,13 @@
 //
 // A texture, with the loader as AssetJobLoader::GetInstance():
 //
-//     auto decoded = loader.Load("decode rock.png",
+//     auto decoded = loader.Load(ASSETTYPE_TEXTURE, "rock.png",
 //         [path] { return DecodeImage(path); },                    // job thread
 //         [this, key](DecodedImage&& image) { m_Textures[key] = Upload(image); }); // main thread
 //     ...
 //     decoded.Wait();   // main thread: returns once the commit has run
 //
-// Audio would do the same: prepare decodes the .wav into PCM, commit stores the clip. A load whose result
-// isn't committed anywhere, but taken by whoever needs it, leaves the commit out and uses Ticket::Take.
+// A load whose result isn't committed anywhere, but taken by whoever needs it, leaves the commit out and uses Ticket::Take.
 //
 // Committing happens on the main thread when it asks for it:
 //   - Wait and WaitAll commit the loads that are ready while they wait, so waiting is never idle;
@@ -48,15 +51,16 @@
 // Loads without a commit callback start at once, since only their consumer knows when they are used up.
 //
 // Failures (an exception from prepare or commit) never reach the engine as exceptions: the ticket reports
-// them and EVENT_ASSET_LOAD_FAILED is raised.
+// them and EVENT_ASSET_LOAD_FAILED is raised. A commit that ran raises EVENT_ASSET_LOAD_COMPLETED.
 class AssetJobLoader {
 public:
     struct Stats {
         std::size_t waiting = 0;        // held back by MaxUncommitted
         std::size_t preparing = 0;      // handed to the job threads (queued there or running)
         std::size_t awaitingCommit = 0; // prepared, the commit has not run yet
-        std::size_t finished = 0;       // committed or taken, since nothing was outstanding last
+        std::size_t finished = 0;       // committed (or prepared, without a commit), since nothing was outstanding last
         std::size_t failed = 0;         // since nothing was outstanding last
+        std::size_t total = 0;          // all of the above: (finished + failed) / total is the progress
     };
 
 private:
@@ -64,12 +68,24 @@ private:
 
     // What the loader needs to know about a load, whatever it returns
     struct LoadState {
+        std::string type;
         std::string name;
         std::function<void()> prepare; // job thread: runs the user's prepare, keeps the result in the typed state
         std::function<void()> commit;  // main thread: empty for loads that are taken
         Phase phase = Phase::Waiting;  // guarded by the loader's mutex
         bool hasCommit = false;
         std::string error;
+
+        bool IsDone() const { return phase == Phase::Done || phase == Phase::Failed; }
+    };
+    using StatePtr = std::shared_ptr<LoadState>;
+
+    // What finishing a load leaves to be done once the mutex is released, in this order
+    struct FollowUp {
+        const char* eventName = nullptr;
+        std::unique_ptr<AssetLoadEventArgs> event;
+        std::unique_ptr<AssetLoadsIdleArgs> idle;
+        std::vector<StatePtr> toStart;
     };
 
     template <typename T>
@@ -90,8 +106,8 @@ public:
         bool HasFailed() const { return m_State && GetInstance().HasFailed(*m_State); }
         std::string GetError() const { return m_State ? GetInstance().GetError(*m_State) : std::string(); }
 
-        // Waits until the load is done, committing whatever else is ready meanwhile (main thread). False if it failed
-        // or can't be waited for here (inside a job).
+        // Waits until the load is done, committing whatever else is ready meanwhile (main thread). False if it failed,
+        // or if it isn't done and can't be waited for here (inside a job or a commit).
         bool Wait() const { return m_State && GetInstance().WaitFor(m_State); }
 
         // Wait, then hands over what prepare returned. For loads without a commit callback; once. Throws if the load failed.
@@ -99,7 +115,7 @@ public:
         {
             if (!m_State) throw std::logic_error("AssetJobLoader: Take on an empty ticket");
             if (m_State->hasCommit) throw std::logic_error("AssetJobLoader: Take on a load that has a commit callback");
-            if (!Wait()) throw std::runtime_error(GetError());
+            if (!Wait()) throw std::runtime_error(HasFailed() ? GetError() : "not loaded yet, and it can't be waited for here");
             if constexpr (!std::is_void_v<T>) {
                 if (!m_State->result) throw std::logic_error("AssetJobLoader: the result was already taken");
                 T value = std::move(*m_State->result);
@@ -119,13 +135,15 @@ public:
 
     // ---- Handing in loads (callable from any thread, including from a prepare) ----
 
+    // type (ASSETTYPE_MODEL, "scene file", ...) and name (its path) are what the events and messages call it.
+
     // prepare returns the asset's data; it is kept for Ticket::Take.
     template <typename Prepare>
-    Ticket<std::invoke_result_t<std::decay_t<Prepare>&>> Load(std::string name, Prepare&& prepare);
+    Ticket<std::invoke_result_t<std::decay_t<Prepare>&>> Load(std::string type, std::string name, Prepare&& prepare);
 
     // commit is called on the main thread with prepare's result (moved: take what you need from it).
     template <typename Prepare, typename Commit>
-    Ticket<std::invoke_result_t<std::decay_t<Prepare>&>> Load(std::string name, Prepare&& prepare, Commit&& commit);
+    Ticket<std::invoke_result_t<std::decay_t<Prepare>&>> Load(std::string type, std::string name, Prepare&& prepare, Commit&& commit);
 
     // ---- Main thread ----
 
@@ -154,19 +172,27 @@ private:
     AssetJobLoader& operator=(const AssetJobLoader&) = delete;
 
     template <typename Result, typename Prepare>
-    std::shared_ptr<TypedState<Result>> MakeState(std::string name, Prepare&& prepare);
+    std::shared_ptr<TypedState<Result>> MakeState(std::string type, std::string name, Prepare&& prepare);
 
-    void Enqueue(std::shared_ptr<LoadState> state);
-    void Submit(const std::shared_ptr<LoadState>& state);
-    void RunPrepare(const std::shared_ptr<LoadState>& state);
-    void RunCommit(const std::shared_ptr<LoadState>& state);
-    bool WaitFor(const std::shared_ptr<LoadState>& state);
-    bool OnMainThread() const;
+    void Enqueue(StatePtr state);
+    void Submit(const StatePtr& state);
+    void RunPrepare(const StatePtr& state);
+    void RunCommit(const StatePtr& state);
+    void Continue(FollowUp& next);
     void PostPump();
 
-    // Called with the mutex held. Collects the loads that may start now into toStart.
-    void FinishLocked(LoadState& state, Phase phase, std::vector<std::shared_ptr<LoadState>>& toStart);
-    void AfterFinish(std::vector<std::shared_ptr<LoadState>>& toStart, bool idle, std::size_t loaded, std::size_t failed);
+    bool WaitFor(const StatePtr& state);
+    bool CanWaitHere(const std::string& what) const;
+
+    // With the mutex held
+    void StartLocked(LoadState& state);                            // to be followed by Submit
+    void StartHeldBackLocked(FollowUp& next);                      // as many as the limit allows, oldest first
+    void FinishLocked(LoadState& state, std::string error, FollowUp& next); // no error: it is loaded
+    // Releases the lock while the commit runs. m_Ready must not be empty.
+    void CommitFront(std::unique_lock<std::mutex>& lock);
+    // Waits until isDone (called with the lock held), committing what is ready meanwhile if this is the main thread
+    template <typename Condition>
+    void CommitUntil(std::unique_lock<std::mutex>& lock, Condition isDone);
 
     bool IsFinished(const LoadState& state) const;
     bool HasFailed(const LoadState& state) const;
@@ -174,10 +200,9 @@ private:
 
     mutable std::mutex m_Mutex;
     std::condition_variable m_Changed;
-    std::deque<std::shared_ptr<LoadState>> m_Backlog; // may hold loads that were started by a Wait since: skipped
-    std::deque<std::shared_ptr<LoadState>> m_Ready;   // prepared, with a commit callback, in the order they finished
+    std::deque<StatePtr> m_Backlog;  // may hold loads that were started by a Wait since: skipped
+    std::deque<StatePtr> m_Ready;    // prepared, with a commit callback, in the order they finished
     std::size_t m_Outstanding = 0;   // handed in and not yet done
-    std::size_t m_Waiting = 0;
     std::size_t m_Preparing = 0;
     std::size_t m_Uncommitted = 0;   // started, with a commit callback, not yet committed
     std::size_t m_MaxUncommitted = 16;
@@ -193,9 +218,10 @@ private:
 // ---------------------------------------------------------------------------------------------------------------
 
 template <typename Result, typename Prepare>
-std::shared_ptr<AssetJobLoader::TypedState<Result>> AssetJobLoader::MakeState(std::string name, Prepare&& prepare)
+std::shared_ptr<AssetJobLoader::TypedState<Result>> AssetJobLoader::MakeState(std::string type, std::string name, Prepare&& prepare)
 {
     auto state = std::make_shared<TypedState<Result>>();
+    state->type = std::move(type);
     state->name = std::move(name);
 
     // Shared so that a prepare that can only be moved still fits in a std::function. The lambda points at the state
@@ -216,11 +242,11 @@ std::shared_ptr<AssetJobLoader::TypedState<Result>> AssetJobLoader::MakeState(st
 
 template <typename Prepare>
 AssetJobLoader::Ticket<std::invoke_result_t<std::decay_t<Prepare>&>>
-AssetJobLoader::Load(std::string name, Prepare&& prepare)
+AssetJobLoader::Load(std::string type, std::string name, Prepare&& prepare)
 {
     using Result = std::invoke_result_t<std::decay_t<Prepare>&>;
 
-    auto state = MakeState<Result>(std::move(name), std::forward<Prepare>(prepare));
+    auto state = MakeState<Result>(std::move(type), std::move(name), std::forward<Prepare>(prepare));
     Ticket<Result> ticket(state);
     Enqueue(std::move(state));
     return ticket;
@@ -228,11 +254,11 @@ AssetJobLoader::Load(std::string name, Prepare&& prepare)
 
 template <typename Prepare, typename Commit>
 AssetJobLoader::Ticket<std::invoke_result_t<std::decay_t<Prepare>&>>
-AssetJobLoader::Load(std::string name, Prepare&& prepare, Commit&& commit)
+AssetJobLoader::Load(std::string type, std::string name, Prepare&& prepare, Commit&& commit)
 {
     using Result = std::invoke_result_t<std::decay_t<Prepare>&>;
 
-    auto state = MakeState<Result>(std::move(name), std::forward<Prepare>(prepare));
+    auto state = MakeState<Result>(std::move(type), std::move(name), std::forward<Prepare>(prepare));
     auto callback = std::make_shared<std::decay_t<Commit>>(std::forward<Commit>(commit));
     TypedState<Result>* typed = state.get();
     state->hasCommit = true;

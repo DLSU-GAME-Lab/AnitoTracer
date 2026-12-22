@@ -3,7 +3,32 @@
 #include <algorithm>
 #include <iostream>
 
-#include "Args/AssetLoadEventArgs.hpp"
+namespace {
+    constexpr const char* kCancelled = "cancelled: the loader is shutting down";
+
+    // Runs one half of a load. Returns why it failed; empty if it didn't.
+    std::string Attempt(const std::function<void()>& half)
+    {
+        std::string error = "unknown error";
+        try {
+            half();
+            return {};
+        }
+        catch (const std::exception& exception) {
+            if (*exception.what()) error = exception.what();
+        }
+        catch (...) {
+        }
+        return error;
+    }
+
+    // While a commit runs, commits that call back into the loader must not run others
+    struct FlagGuard {
+        bool& flag;
+        explicit FlagGuard(bool& value) : flag(value) { flag = true; }
+        ~FlagGuard() { flag = false; }
+    };
+}
 
 AssetJobLoader& AssetJobLoader::GetInstance()
 {
@@ -11,55 +36,87 @@ AssetJobLoader& AssetJobLoader::GetInstance()
     return instance;
 }
 
-bool AssetJobLoader::OnMainThread() const
-{
-    // Before Initialize and after Shutdown there is no job thread, so the caller is the only thread there is
-    const ThreadManager& threads = ThreadManager::GetInstance();
-    return !threads.IsInitialized() || threads.IsMainThread();
-}
-
 // ---- Handing in loads ----
 
-void AssetJobLoader::Enqueue(std::shared_ptr<LoadState> state)
+void AssetJobLoader::Enqueue(StatePtr state)
 {
-    bool start = false;
     {
         std::lock_guard lock(m_Mutex);
         if (m_ShuttingDown) {
             state->phase = Phase::Failed;
-            state->error = "cancelled: the loader is shutting down";
-            state->prepare = nullptr;
-            state->commit = nullptr;
+            state->error = kCancelled;
             return;
         }
 
         ++m_Outstanding;
-        if (state->hasCommit) {
-            if (m_Uncommitted >= m_MaxUncommitted) {
-                state->phase = Phase::Waiting;
-                m_Backlog.push_back(state);
-                ++m_Waiting;
-                return;
-            }
-            ++m_Uncommitted;
+        if (state->hasCommit && m_Uncommitted >= m_MaxUncommitted) {
+            m_Backlog.push_back(std::move(state));
+            return;
         }
-        state->phase = Phase::Preparing;
-        ++m_Preparing;
-        start = true;
+        StartLocked(*state);
     }
-
-    if (start) Submit(state);
+    Submit(state);
 }
 
-void AssetJobLoader::Submit(const std::shared_ptr<LoadState>& state)
+void AssetJobLoader::Submit(const StatePtr& state)
 {
     // Runs on the calling thread if there are no job threads, so this must not hold the mutex
-    ThreadManager::GetInstance().Submit(state->name, [this, state] { RunPrepare(state); });
+    ThreadManager::GetInstance().Submit(state->type + " " + state->name, [this, state] { RunPrepare(state); });
+}
+
+// ---- Bookkeeping, with the mutex held ----
+
+void AssetJobLoader::StartLocked(LoadState& state)
+{
+    state.phase = Phase::Preparing;
+    ++m_Preparing;
+    if (state.hasCommit) ++m_Uncommitted;
+}
+
+void AssetJobLoader::StartHeldBackLocked(FollowUp& next)
+{
+    while (!m_ShuttingDown && m_Uncommitted < m_MaxUncommitted && !m_Backlog.empty()) {
+        StatePtr state = std::move(m_Backlog.front());
+        m_Backlog.pop_front();
+        if (state->phase != Phase::Waiting) continue; // a Wait started it already
+        StartLocked(*state);
+        next.toStart.push_back(std::move(state));
+    }
+}
+
+void AssetJobLoader::FinishLocked(LoadState& state, std::string error, FollowUp& next)
+{
+    const bool failed = !error.empty();
+    state.phase = failed ? Phase::Failed : Phase::Done;
+    state.error = std::move(error);
+    if (state.hasCommit) --m_Uncommitted;
+    --m_Outstanding;
+    ++(failed ? m_FailedSinceIdle : m_FinishedSinceIdle);
+
+    // Without a commit it is only prepared so far: whoever takes the result says when the asset can be used
+    if (failed || state.hasCommit) {
+        next.eventName = failed ? EVENT_ASSET_LOAD_FAILED : EVENT_ASSET_LOAD_COMPLETED;
+        next.event = std::make_unique<AssetLoadEventArgs>(state.type, state.name, state.error);
+    }
+    if (m_Outstanding == 0) {
+        next.idle = std::make_unique<AssetLoadsIdleArgs>(m_FinishedSinceIdle, m_FailedSinceIdle);
+        m_FinishedSinceIdle = 0;
+        m_FailedSinceIdle = 0;
+    }
+    StartHeldBackLocked(next); // a place may be free now
+}
+
+void AssetJobLoader::Continue(FollowUp& next)
+{
+    ThreadManager& threads = ThreadManager::GetInstance();
+    if (next.event) threads.QueueEvent(next.eventName, std::move(next.event));
+    if (next.idle) threads.QueueEvent(EVENT_ASSET_LOADS_IDLE, std::move(next.idle));
+    for (const StatePtr& state : next.toStart) Submit(state);
 }
 
 // ---- The job thread's half ----
 
-void AssetJobLoader::RunPrepare(const std::shared_ptr<LoadState>& state)
+void AssetJobLoader::RunPrepare(const StatePtr& state)
 {
     // Shutdown is waiting for the preparations that are running; one that has not begun need not
     bool skip;
@@ -68,128 +125,67 @@ void AssetJobLoader::RunPrepare(const std::shared_ptr<LoadState>& state)
         skip = m_ShuttingDown;
     }
 
-    std::string error;
-    if (!skip) {
-        try {
-            state->prepare();
-        }
-        catch (const std::exception& exception) {
-            error = exception.what();
-            if (error.empty()) error = "unknown error";
-        }
-        catch (...) {
-            error = "unknown error";
-        }
-    }
+    std::string error = skip ? std::string(kCancelled) : Attempt(state->prepare);
     state->prepare = nullptr; // let go of what it captured
 
-    std::vector<std::shared_ptr<LoadState>> toStart;
-    bool idle = false;
-    std::size_t loaded = 0;
-    std::size_t failed = 0;
+    FollowUp next;
     bool needsPump = false;
-    bool cancelled = false;
     {
         std::lock_guard lock(m_Mutex);
         --m_Preparing;
-        if (!error.empty()) {
-            state->error = error;
-            FinishLocked(*state, Phase::Failed, toStart);
+        if (m_ShuttingDown) {
+            FinishLocked(*state, kCancelled, next);
+            next = {}; // cancelled, not failed: there is nothing to tell anybody
         }
-        else if (m_ShuttingDown) {
-            cancelled = true;
-            state->error = "cancelled: the loader is shutting down";
-            FinishLocked(*state, Phase::Failed, toStart);
-        }
-        else if (state->hasCommit) {
+        else if (error.empty() && state->hasCommit) {
             state->phase = Phase::Prepared;
             m_Ready.push_back(state);
             needsPump = true;
         }
         else {
-            FinishLocked(*state, Phase::Done, toStart); // the result waits in the state for Ticket::Take
+            FinishLocked(*state, std::move(error), next); // the result, if any, waits in the state for Ticket::Take
         }
-        idle = m_Outstanding == 0;
-        if (idle) { loaded = m_FinishedSinceIdle; failed = m_FailedSinceIdle; m_FinishedSinceIdle = 0; m_FailedSinceIdle = 0; }
     }
     m_Changed.notify_all();
 
-    if (!error.empty() && !cancelled) {
-        ThreadManager::GetInstance().QueueEvent(EVENT_ASSET_LOAD_FAILED, std::make_unique<AssetLoadEventArgs>(state->name, error));
-    }
-    AfterFinish(toStart, idle, loaded, failed);
+    Continue(next);
     if (needsPump) PostPump();
 }
 
 // ---- The main thread's half ----
 
-void AssetJobLoader::RunCommit(const std::shared_ptr<LoadState>& state)
+void AssetJobLoader::RunCommit(const StatePtr& state)
 {
-    std::string error;
-    try {
-        state->commit();
-    }
-    catch (const std::exception& exception) {
-        error = exception.what();
-        if (error.empty()) error = "unknown error";
-    }
-    catch (...) {
-        error = "unknown error";
-    }
+    std::string error = Attempt(state->commit);
     state->commit = nullptr;
 
-    std::vector<std::shared_ptr<LoadState>> toStart;
-    bool idle = false;
-    std::size_t loaded = 0;
-    std::size_t failed = 0;
+    FollowUp next;
     {
         std::lock_guard lock(m_Mutex);
-        if (!error.empty()) state->error = error;
-        FinishLocked(*state, error.empty() ? Phase::Done : Phase::Failed, toStart);
-        idle = m_Outstanding == 0;
-        if (idle) { loaded = m_FinishedSinceIdle; failed = m_FailedSinceIdle; m_FinishedSinceIdle = 0; m_FailedSinceIdle = 0; }
+        FinishLocked(*state, std::move(error), next);
     }
     m_Changed.notify_all();
-
-    if (!error.empty()) {
-        ThreadManager::GetInstance().QueueEvent(EVENT_ASSET_LOAD_FAILED, std::make_unique<AssetLoadEventArgs>(state->name, error));
-    }
-    AfterFinish(toStart, idle, loaded, failed);
+    Continue(next);
 }
 
-void AssetJobLoader::FinishLocked(LoadState& state, Phase phase, std::vector<std::shared_ptr<LoadState>>& toStart)
+void AssetJobLoader::CommitFront(std::unique_lock<std::mutex>& lock)
 {
-    state.phase = phase;
-    if (state.hasCommit && m_Uncommitted > 0) --m_Uncommitted;
-    if (m_Outstanding > 0) --m_Outstanding;
-    ++(phase == Phase::Done ? m_FinishedSinceIdle : m_FailedSinceIdle);
+    const StatePtr state = std::move(m_Ready.front());
+    m_Ready.pop_front();
 
-    // A slot is free: the loads that were held back go on, oldest first
-    while (!m_ShuttingDown && m_Uncommitted < m_MaxUncommitted && !m_Backlog.empty()) {
-        std::shared_ptr<LoadState> next = std::move(m_Backlog.front());
-        m_Backlog.pop_front();
-        if (next->phase != Phase::Waiting) continue; // a Wait started it already
-        --m_Waiting;
-        next->phase = Phase::Preparing;
-        ++m_Preparing;
-        ++m_Uncommitted;
-        toStart.push_back(std::move(next));
+    lock.unlock();
+    {
+        FlagGuard pumping(m_Pumping);
+        RunCommit(state);
     }
-}
-
-void AssetJobLoader::AfterFinish(std::vector<std::shared_ptr<LoadState>>& toStart, bool idle, std::size_t loaded, std::size_t failed)
-{
-    for (const auto& next : toStart) Submit(next);
-    if (idle) {
-        ThreadManager::GetInstance().QueueEvent(EVENT_ASSET_LOADS_IDLE, std::make_unique<AssetLoadsIdleArgs>(loaded, failed));
-    }
+    lock.lock();
 }
 
 void AssetJobLoader::PostPump()
 {
     if (m_PumpPosted.exchange(true)) return;
 
-    ThreadManager::GetInstance().PostToMainThread([this] {
+    ThreadManager::GetInstance().PostToMainThread("commit loaded assets", [this] {
         m_PumpPosted = false;
         std::chrono::microseconds budget;
         {
@@ -209,25 +205,17 @@ void AssetJobLoader::PostPump()
 
 std::size_t AssetJobLoader::Pump(std::chrono::microseconds budget)
 {
-    if (!OnMainThread()) {
+    if (!ThreadManager::GetInstance().IsMainThread()) {
         std::cerr << "[AssetJobLoader] Pump ignored: not on the main thread" << std::endl;
         return 0;
     }
     if (m_Pumping) return 0;
-    m_Pumping = true;
-    struct Reset { bool& flag; ~Reset() { flag = false; } } reset{ m_Pumping };
 
     const auto begin = std::chrono::steady_clock::now();
     std::size_t committed = 0;
-    while (true) {
-        std::shared_ptr<LoadState> next;
-        {
-            std::lock_guard lock(m_Mutex);
-            if (m_Ready.empty()) break;
-            next = std::move(m_Ready.front());
-            m_Ready.pop_front();
-        }
-        RunCommit(next);
+    std::unique_lock lock(m_Mutex);
+    while (!m_Ready.empty()) {
+        CommitFront(lock);
         ++committed;
         if (budget.count() > 0 && std::chrono::steady_clock::now() - begin >= budget) break;
     }
@@ -236,10 +224,96 @@ std::size_t AssetJobLoader::Pump(std::chrono::microseconds budget)
 
 // ---- Waiting ----
 
+bool AssetJobLoader::CanWaitHere(const std::string& what) const
+{
+    const char* reason = nullptr;
+    if (ThreadManager::IsInsideJob()) reason = "a job";
+    else if (ThreadManager::GetInstance().IsMainThread() && m_Pumping) reason = "a commit callback";
+    if (!reason) return true;
+
+    std::cerr << "[AssetJobLoader] Wait refused: " << reason << " cannot wait for " << what << std::endl;
+    return false;
+}
+
+template <typename Condition>
+void AssetJobLoader::CommitUntil(std::unique_lock<std::mutex>& lock, Condition isDone)
+{
+    const bool canCommit = ThreadManager::GetInstance().IsMainThread();
+    while (!isDone()) {
+        if (canCommit && !m_Ready.empty()) CommitFront(lock);
+        else m_Changed.wait(lock);
+    }
+}
+
+bool AssetJobLoader::WaitFor(const StatePtr& state)
+{
+    std::unique_lock lock(m_Mutex);
+    if (state->IsDone()) return state->phase == Phase::Done; // nothing to wait for: fine anywhere
+    if (!CanWaitHere(state->type + " '" + state->name + "'")) return false;
+
+    // Held back by the limit: whoever waits for it needs it now
+    if (state->phase == Phase::Waiting) {
+        StartLocked(*state);
+        lock.unlock();
+        Submit(state);
+        lock.lock();
+    }
+
+    CommitUntil(lock, [&state] { return state->IsDone(); });
+    return state->phase == Phase::Done;
+}
+
+bool AssetJobLoader::WaitAll()
+{
+    if (!CanWaitHere("all loads")) return false;
+
+    std::unique_lock lock(m_Mutex);
+    CommitUntil(lock, [this] { return m_Outstanding == 0; });
+    return true;
+}
+
+void AssetJobLoader::Shutdown()
+{
+    std::vector<StatePtr> dropped;
+    {
+        std::unique_lock lock(m_Mutex);
+        m_ShuttingDown = true;
+
+        // Not started, or prepared and waiting for a commit that will not come
+        for (StatePtr& state : m_Backlog) {
+            if (state->phase == Phase::Waiting) dropped.push_back(std::move(state));
+        }
+        m_Backlog.clear();
+        m_Uncommitted -= m_Ready.size();
+        for (StatePtr& state : m_Ready) dropped.push_back(std::move(state));
+        m_Ready.clear();
+        for (const StatePtr& state : dropped) {
+            state->phase = Phase::Failed;
+            state->error = kCancelled;
+            --m_Outstanding;
+        }
+
+        // Preparations that are running finish by themselves; RunPrepare drops their results
+        m_Changed.wait(lock, [this] { return m_Preparing == 0; });
+        m_ShuttingDown = false;
+        m_FinishedSinceIdle = 0;
+        m_FailedSinceIdle = 0;
+    }
+    m_Changed.notify_all();
+
+    // What the dropped loads captured is released here, outside the mutex (their tickets may live on)
+    for (const StatePtr& state : dropped) {
+        state->prepare = nullptr;
+        state->commit = nullptr;
+    }
+}
+
+// ---- Settings and numbers ----
+
 bool AssetJobLoader::IsFinished(const LoadState& state) const
 {
     std::lock_guard lock(m_Mutex);
-    return state.phase == Phase::Done || state.phase == Phase::Failed;
+    return state.IsDone();
 }
 
 bool AssetJobLoader::HasFailed(const LoadState& state) const
@@ -254,146 +328,29 @@ std::string AssetJobLoader::GetError(const LoadState& state) const
     return state.error;
 }
 
-bool AssetJobLoader::WaitFor(const std::shared_ptr<LoadState>& state)
-{
-    if (ThreadManager::IsInsideJob()) {
-        std::cerr << "[AssetJobLoader] Wait refused: a job cannot wait for a load ('" << state->name << "')" << std::endl;
-        return false;
-    }
-    const bool canCommit = OnMainThread();
-    if (canCommit && m_Pumping) {
-        std::cerr << "[AssetJobLoader] Wait refused: a commit callback cannot wait for a load ('" << state->name << "')" << std::endl;
-        return false;
-    }
-
-    std::unique_lock lock(m_Mutex);
-
-    // Held back by the limit: whoever waits for it needs it now
-    if (state->phase == Phase::Waiting) {
-        state->phase = Phase::Preparing;
-        --m_Waiting;
-        ++m_Preparing;
-        ++m_Uncommitted;
-        lock.unlock();
-        Submit(state);
-        lock.lock();
-    }
-
-    while (state->phase != Phase::Done && state->phase != Phase::Failed) {
-        if (canCommit && !m_Ready.empty()) {
-            std::shared_ptr<LoadState> next = std::move(m_Ready.front());
-            m_Ready.pop_front();
-            lock.unlock();
-            {
-                m_Pumping = true;
-                struct Reset { bool& flag; ~Reset() { flag = false; } } reset{ m_Pumping };
-                RunCommit(next);
-            }
-            lock.lock();
-            continue;
-        }
-        m_Changed.wait(lock);
-    }
-    return state->phase == Phase::Done;
-}
-
-bool AssetJobLoader::WaitAll()
-{
-    if (ThreadManager::IsInsideJob()) {
-        std::cerr << "[AssetJobLoader] WaitAll refused: a job cannot wait for the loads" << std::endl;
-        return false;
-    }
-    const bool canCommit = OnMainThread();
-    if (canCommit && m_Pumping) {
-        std::cerr << "[AssetJobLoader] WaitAll refused: a commit callback cannot wait for the loads" << std::endl;
-        return false;
-    }
-
-    std::unique_lock lock(m_Mutex);
-    while (m_Outstanding > 0) {
-        if (canCommit && !m_Ready.empty()) {
-            std::shared_ptr<LoadState> next = std::move(m_Ready.front());
-            m_Ready.pop_front();
-            lock.unlock();
-            {
-                m_Pumping = true;
-                struct Reset { bool& flag; ~Reset() { flag = false; } } reset{ m_Pumping };
-                RunCommit(next);
-            }
-            lock.lock();
-            continue;
-        }
-        m_Changed.wait(lock);
-    }
-    return true;
-}
-
-void AssetJobLoader::Shutdown()
-{
-    std::vector<std::shared_ptr<LoadState>> dropped;
-    {
-        std::unique_lock lock(m_Mutex);
-        m_ShuttingDown = true;
-
-        // Not started, or prepared and waiting for a commit that will not come
-        auto cancel = [&](std::shared_ptr<LoadState>& state) {
-            state->phase = Phase::Failed;
-            state->error = "cancelled: the loader is shutting down";
-            state->prepare = nullptr;
-            state->commit = nullptr;
-            if (state->hasCommit && m_Uncommitted > 0) --m_Uncommitted;
-            if (m_Outstanding > 0) --m_Outstanding;
-            dropped.push_back(std::move(state));
-        };
-        for (auto& state : m_Backlog) {
-            if (state && state->phase == Phase::Waiting) { --m_Waiting; cancel(state); }
-        }
-        m_Backlog.clear();
-        for (auto& state : m_Ready) cancel(state);
-        m_Ready.clear();
-
-        // Preparations that are running finish by themselves; RunPrepare drops their results
-        m_Changed.wait(lock, [this] { return m_Preparing == 0; });
-        m_ShuttingDown = false;
-        m_FinishedSinceIdle = 0;
-        m_FailedSinceIdle = 0;
-    }
-    m_Changed.notify_all();
-    dropped.clear(); // what the dropped loads captured is released here, outside the mutex
-}
-
-// ---- Settings and numbers ----
-
 AssetJobLoader::Stats AssetJobLoader::GetStats() const
 {
     std::lock_guard lock(m_Mutex);
     Stats stats;
-    stats.waiting = m_Waiting;
+    stats.waiting = static_cast<std::size_t>(std::count_if(m_Backlog.begin(), m_Backlog.end(),
+        [](const StatePtr& state) { return state->phase == Phase::Waiting; }));
     stats.preparing = m_Preparing;
     stats.awaitingCommit = m_Ready.size();
     stats.finished = m_FinishedSinceIdle;
     stats.failed = m_FailedSinceIdle;
+    stats.total = m_Outstanding + m_FinishedSinceIdle + m_FailedSinceIdle;
     return stats;
 }
 
 void AssetJobLoader::SetMaxUncommitted(std::size_t count)
 {
-    std::vector<std::shared_ptr<LoadState>> toStart;
+    FollowUp next;
     {
         std::lock_guard lock(m_Mutex);
         m_MaxUncommitted = std::max<std::size_t>(count, 1);
-        while (!m_ShuttingDown && m_Uncommitted < m_MaxUncommitted && !m_Backlog.empty()) {
-            std::shared_ptr<LoadState> next = std::move(m_Backlog.front());
-            m_Backlog.pop_front();
-            if (next->phase != Phase::Waiting) continue;
-            --m_Waiting;
-            next->phase = Phase::Preparing;
-            ++m_Preparing;
-            ++m_Uncommitted;
-            toStart.push_back(std::move(next));
-        }
+        StartHeldBackLocked(next);
     }
-    for (const auto& next : toStart) Submit(next);
+    Continue(next);
 }
 
 void AssetJobLoader::SetFrameBudget(std::chrono::microseconds budget)
