@@ -21,6 +21,22 @@ jobs:
         shell: cmd
         run: call setup.bat < nul
 
+      # GitHub's Windows runners lost unzip in December 2026, and the Vulkan SDK action below needs it.
+      # This adds a small stand-in that uses Windows' own tar, and does nothing if the runner has unzip.
+      # Can be removed once https://github.com/actions/runner-images/issues/15504 is fixed.
+      - name: Provide unzip if it is missing
+        shell: bash
+        run: |
+          if command -v unzip; then exit 0; fi
+          mkdir -p "$RUNNER_TEMP/unzip"
+          cat > "$RUNNER_TEMP/unzip/unzip" <<'EOF'
+          #!/bin/bash
+          # Only handles: unzip -d <folder> <zip file>
+          if [ $# -ne 3 ] || [ "$1" != "-d" ]; then echo "unzip stand-in: unsupported arguments: $*" >&2; exit 1; fi
+          mkdir -p "$2" && exec "$SYSTEMROOT/System32/tar.exe" -xf "$3" -C "$2"
+          EOF
+          echo "$RUNNER_TEMP/unzip" >> "$GITHUB_PATH"
+
       - name: Install Vulkan SDK
         uses: humbletim/setup-vulkan-sdk@v1.2.1
         with:
