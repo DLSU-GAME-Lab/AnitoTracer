@@ -110,5 +110,6 @@ if(BUILD_TESTING)
 		anito::scripting
 		assimp::assimp
 	)
+	copy_assimp_dlls(animation_component_tests)
 	add_test(NAME animation_component_tests COMMAND animation_component_tests)
 endif()

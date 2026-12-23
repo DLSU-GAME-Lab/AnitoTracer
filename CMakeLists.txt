@@ -44,7 +44,7 @@ endif()
 
 find_package(glm CONFIG REQUIRED)
 find_package(Vulkan REQUIRED)
-find_package(assimp CONFIG REQUIRED)
+include(assimp.cmake)
 
 add_compile_definitions(PLATFORM_WIN32=1)
 
@@ -151,6 +151,7 @@ add_custom_command(TARGET AnitoTracer_Rebuild POST_BUILD
 
 
 copy_required_dlls(AnitoTracer_Rebuild DXC_REQUIRED YES)
+copy_assimp_dlls(AnitoTracer_Rebuild)
 #add_custom_command(
 #    TARGET AnitoTracer_Rebuild POST_BUILD
 #    COMMAND ${CMAKE_COMMAND} -E copy_directory
