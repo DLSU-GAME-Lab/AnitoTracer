@@ -19,6 +19,10 @@ namespace Diligent {
         // with CreatePasses. Called again when the pipeline must be rebuilt (pipeline switch, MSAA toggle).
         void InitializePipeline(IRenderDevice* pDevice, ISwapChain* pSwapChain) final;
 
+        // The scene the passes are about to be built for, before InitializePipeline: for pipelines whose shaders depend on
+        // what the scene holds, so that they don't build them once more on the first frame
+        virtual void ExpectScene(const RenderData& renderData, const ProjectSettings& settings) {}
+
         // Draws the scene's opaque models into target
         void Render(IDeviceContext* pContext, const RenderData& renderData, const FrameTarget& target,
             const ProjectSettings& settings, const FogConstants& fog);

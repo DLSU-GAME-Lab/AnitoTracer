@@ -1,4 +1,5 @@
 #include "FileDialogue.hpp"
+#include "ThreadManager.hpp"
 
 #include <nfd.h>
 #include <algorithm>
@@ -44,6 +45,12 @@ void gbe::FileDialogue::Init()
 
 std::string gbe::FileDialogue::GetFilePath(OpType optype, std::string extension)
 {
+	// The dialog belongs to the window, so to the main thread, where Init has set up what it needs. Panels ask for it on the UI thread
+	ThreadManager& threads = ThreadManager::GetInstance();
+	if (!threads.IsMainThread()) {
+		return threads.RunOn(EngineThread::Main, "file dialog", [&] { return GetFilePath(optype, extension); });
+	}
+
 	std::string outPathStr = "";
 
 	if (!extension.empty() && extension[0] == '.')

@@ -93,6 +93,11 @@ namespace Diligent {
             return extension == ".hdr";
         }
 
+        glm::vec3 SolidColor(const ProjectSkySettings& settings)
+        {
+            return glm::clamp(glm::vec3(settings.color[0], settings.color[1], settings.color[2]), 0.0f, kMaxSkyValue);
+        }
+
         // Paths inside the project are stored relative to it. Anything else is used as is, which for a relative
         // path means relative to the working directory (the built-in Assets folder).
         std::string ResolveTexturePath(const std::string& texturePath, const std::filesystem::path& projectDir)
@@ -150,21 +155,22 @@ namespace Diligent {
         return pass;
     }
 
+    bool SkyEnvironment::IsUpToDate(const ProjectSkySettings& settings, const std::filesystem::path& projectDir, bool buildLighting) const
+    {
+        if (!m_pDevice) return true;
+        if (settings.mode == SKY_MODE_SOLID_COLOR) return m_Source == Source::SolidColor && SolidColor(settings) == m_Color;
+        return m_Source == Source::Texture && settings.texture_path == m_TexturePath && projectDir == m_ProjectDir && buildLighting == m_LightingRequested;
+    }
+
     bool SkyEnvironment::Update(IDeviceContext* pContext, const ProjectSkySettings& settings, const std::filesystem::path& projectDir, bool buildLighting)
     {
-        if (!m_pDevice || !pContext) return false;
+        if (!pContext || IsUpToDate(settings, projectDir, buildLighting)) return false;
 
         if (settings.mode == SKY_MODE_SOLID_COLOR) {
-            const glm::vec3 color = glm::clamp(glm::vec3(settings.color[0], settings.color[1], settings.color[2]), 0.0f, kMaxSkyValue);
-            if (m_Source == Source::SolidColor && color == m_Color) return false;
-
+            const glm::vec3 color = SolidColor(settings);
             m_Source = Source::SolidColor;
             m_Color = color;
             return BuildSolidColor(color);
-        }
-
-        if (m_Source == Source::Texture && settings.texture_path == m_TexturePath && projectDir == m_ProjectDir && buildLighting == m_LightingRequested) {
-            return false;
         }
 
         // Remembered before building, so a file that fails to load is reported once instead of retried every frame

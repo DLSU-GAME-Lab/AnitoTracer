@@ -243,6 +243,7 @@ target_include_directories(${CUR_TARGET_NAME} PRIVATE "${CMAKE_CURRENT_BINARY_DI
 target_link_libraries(${CUR_TARGET_NAME}
 	PRIVATE
 	anito::rendering
+	anito::threading
 )
 
 target_link_libraries(${CUR_TARGET_NAME}

@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <variant>
+#include <vector>
 
 // Ensure Unicode Windows API
 #ifndef UNICODE
@@ -70,7 +72,7 @@ private:
     void Update();
     void Render();
     void UpdateCameraControls();
-    void HandleObjectPicking(const Diligent::SwapChainDesc& SCDesc, const class RenderData& renderData);
+    void HandleObjectPicking(const RenderData& renderData);
 
     //Event handlers
     void HandleInitializeEvent(const gbe::EventArgs* args);
@@ -78,6 +80,10 @@ private:
     void HandleRenderEndEvent(const gbe::EventArgs* args);
     void HandlePlay(const gbe::EventArgs* args);
     void HandleStopPlay(const gbe::EventArgs* args);
+    void HandleThreadFailed(const ThreadEventArgs* args);
+    void HandleJobFailed(const JobEventArgs* args);
+    void HandleAssetLoadFailed(const AssetLoadEventArgs* args);
+    void HandleFileLoadFailed(const FileLoadEventArgs* args);
 
 private:
     Diligent::RefCntAutoPtr<Diligent::IRenderDevice>  m_pDevice;
@@ -93,12 +99,20 @@ private:
 
     HierarchyObject::Ref m_MainCam;
 
+    // The project and scene files given on the command line, read on job threads since Initialize and applied by InitManagers
+    std::vector<std::uint64_t> m_StartupLoads;
+
     //Subscription properties
     ScopedSubscription m_OnInitializeSub;
     ScopedSubscription m_OnRenderStartSub;
     ScopedSubscription m_OnRenderEndSub;
     ScopedSubscription m_OnPlaySub;
     ScopedSubscription m_OnStopPlaySub;
+    ScopedSubscription m_OnThreadFailedSub;
+    ScopedSubscription m_OnJobFailedSub;
+    ScopedSubscription m_OnAssetLoadFailedSub;
+    ScopedSubscription m_OnProjectLoadFailedSub;
+    ScopedSubscription m_OnSceneLoadFailedSub;
 
     gbe::ScopedSubscription m_OnWindowResizeSub;
     void HandleWindowResizeEvent(const WindowResizeArgs* args);

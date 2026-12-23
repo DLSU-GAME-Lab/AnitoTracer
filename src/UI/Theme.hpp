@@ -101,7 +101,7 @@ inline void ApplyTheme()
     style.Colors[ImGuiCol_TextSelectedBg] = ImVec4(0.275f, 0.376f, 0.486f, 0.549f);
     style.Colors[ImGuiCol_DragDropTarget] = ImVec4(0.267f, 0.267f, 0.267f, 1.0f);
 
-    style.Colors[ImGuiCol_NavHighlight] = ImVec4(0.1647f, 0.5176f, 0.8235f, 0.45f);
+    style.Colors[ImGuiCol_NavCursor] = ImVec4(0.1647f, 0.5176f, 0.8235f, 0.45f);
     style.Colors[ImGuiCol_NavWindowingHighlight] = ImVec4(0.1647f, 0.5176f, 0.8235f, 0.85f);
     style.Colors[ImGuiCol_NavWindowingDimBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.25f);
     style.Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.60f);

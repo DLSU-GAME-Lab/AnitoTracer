@@ -8,7 +8,8 @@
 // Small helpers shared by every pipeline, so pipelines only describe what is specific to them
 namespace Diligent::PipelineUtils {
 
-    // Sample count that MSAA-aware PSOs and targets must use, from UserSettings
+    // How many samples the scene passes draw with. RendererManager sets it, together with the pipelines that are built for it.
+    void SetMSAAEnabled(bool enabled);
     Uint8 GetMSAASampleCount();
 
     // Format every scene pass draws into (skybox, scene pipelines, particles, debug lines, TAA, post effects).

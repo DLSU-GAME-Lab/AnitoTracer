@@ -39,6 +39,9 @@ namespace Diligent {
         // True when this frame's TLAS holds a cutout or glass, whose triangles rays have to judge
         bool HasAlphaGeometry() const { return m_HasAlphaGeometry; }
 
+        // The same for a scene that isn't built yet, to know which shaders its rays will need
+        static bool HoldsAlphaGeometry(const RenderData& renderData, bool transmissionIsGlass);
+
         // This frame's records, or nullptr when they are off. The buffer can be replaced by Build, so bind it every frame.
         IBufferView* GetGeometryRecordsSRV() const { return m_GeometryRecords.GetSRV(); }
 

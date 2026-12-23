@@ -6,6 +6,8 @@ namespace Diligent {
     // Forward PBR with ray-traced shadows, sky lighting and reflections against the scene TLAS (Shaders/hybrid_ps.hlsl)
     class HybridPipeline : public ScenePipeline {
     public:
+        // Decides whether the ray passes are built with the code that judges cutouts and glass
+        void ExpectScene(const RenderData& renderData, const ProjectSettings& settings) override;
         void StartFrameRender(IDeviceContext* pContext, const RenderData& renderData) override;
         void UpdateProjectSettings(IDeviceContext* pContext, const ProjectSettings& settings) override;
 
@@ -65,7 +67,8 @@ namespace Diligent {
 
     private:
         // Compiles the code that lets rays judge cutouts and glass in while the scene holds any, and out again once it has
-        // not for a while. Rebuilds the ray passes' PSOs when that changes, which hitches for a moment.
+        // not for a while. Rebuilds the ray passes' PSOs when that changes, which hitches for a moment. The scene that was
+        // there when the passes were built doesn't: see ExpectScene.
         void UpdateAlphaRays();
         bool m_AlphaRays = false;
         int m_FramesWithoutAlphaGeometry = 0;

@@ -22,6 +22,10 @@ class AssetPipeline {
 	SINGLETON_MACRO_CUSTOM(AssetPipeline);
 
 public:
+	// Starts the slow part of loading the folder's assets on the job threads (models: reading the files, decoding the
+	// textures), without loading anything. IncludeFolder and IncludeProjectFolder do this themselves; calling this first, with
+	// the same path, gives the background work a head start (while the window and the device are made, say). Main thread.
+	static void PrefetchFolder(std::filesystem::path folderpath);
 	static void IncludeFolder(std::filesystem::path folderpath);
 	static void IncludeProjectFolder(std::filesystem::path folderpath);
 	static void RescanProjectFolder(std::filesystem::path folderpath);

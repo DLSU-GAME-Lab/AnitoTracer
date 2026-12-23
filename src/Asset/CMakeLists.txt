@@ -6,6 +6,8 @@ set(${CUR_TARGET_NAME}_src
 	AssetPipeline.cpp
 	Types/AnimationClip.cpp
 	Types/AnimationClip.hpp
+	ProjectSceneLoadManager.cpp
+	ProjectSceneLoadManager.hpp
 )
 add_library(${CUR_TARGET_NAME} STATIC ${${CUR_TARGET_NAME}_src})
 add_library(anito::${CUR_TARGET_SUBLIBNAME} ALIAS ${CUR_TARGET_NAME})
@@ -17,6 +19,7 @@ target_link_libraries(${CUR_TARGET_NAME}
 	anito::serialization
 	anito::rendering
 	anito::audio
+	anito::threading
 )
 
 #PUBLIC

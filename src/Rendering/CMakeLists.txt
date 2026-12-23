@@ -24,6 +24,7 @@ set(${CUR_TARGET_NAME}_src
 	SceneConstants.hpp
 	SceneConstants.cpp
 
+	RenderFrame.hpp
 	RendererManager.hpp
 	RendererManager.cpp
 
@@ -135,6 +136,7 @@ target_link_libraries(${CUR_TARGET_NAME}
 
 	anito::asset
 	anito::event
+	anito::threading
 )
 
 target_include_directories(${CUR_TARGET_NAME}

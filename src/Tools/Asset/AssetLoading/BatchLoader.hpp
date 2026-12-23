@@ -34,6 +34,9 @@ namespace gbe {
             MetaNamingStrategy namingStrategy = MetaNamingStrategy::AppendToFilename;
 
             std::function<void(const fs::path& sourcePath, const fs::path& metaPath)> loader;
+
+            // Optional. Starts the slow part of loading a file in the background, so the loader finds it done
+            std::function<void(const fs::path& sourcePath)> prefetch;
         };
 
         template <typename TMeta>
@@ -43,7 +46,9 @@ namespace gbe {
             const std::string& metaSuffix,
             std::function<TMeta*(const fs::path& sourcePath)> loader = nullptr,
             bool isDeferred = false,
-            MetaNamingStrategy namingStrategy = MetaNamingStrategy::AppendToFilename)
+            MetaNamingStrategy namingStrategy = MetaNamingStrategy::AppendToFilename,
+            // Called for every matching file before any is loaded, and again by PrefetchDirectory. Must be harmless to repeat.
+            std::function<void(const fs::path& sourcePath)> prefetch = nullptr)
         {
             static_assert(std::is_base_of_v<IAsset, TMeta>, "TMeta template argument must derive from gbe::IAsset");
 
@@ -53,6 +58,7 @@ namespace gbe {
             config.metaSuffix = metaSuffix;
             config.isDeferred = isDeferred;
             config.namingStrategy = namingStrategy;
+            config.prefetch = std::move(prefetch);
 
             config.loader = [loader](const fs::path& sourcePath, const fs::path& metaPath) {
                 if (!loader) {
@@ -105,50 +111,42 @@ namespace gbe {
             GetInstance().m_categories.push_back(config);
         }
 
+        // Lets the categories that can prefetch start on every matching file in the directory, without loading anything.
+        // LoadAssetsFromDirectory does this itself first; calling it earlier gives the background work a head start.
+        static void PrefetchDirectory(const fs::path& directory) {
+            if (!fs::exists(directory) || !fs::is_directory(directory)) return;
+            PrefetchFiles(GetAllFilepaths(directory));
+        }
+
         // Phase 3: Load registered assets
-        static void LoadAssetsFromDirectory(const fs::path& directory, std::function<bool()> isAsyncPending = nullptr) {
+        static void LoadAssetsFromDirectory(const fs::path& directory) {
             if (!fs::exists(directory) || !fs::is_directory(directory)) return;
 
             auto filepaths = GetAllFilepaths(directory);
-            std::vector<std::pair<CategoryConfig, fs::path>> deferredLoads;
+            PrefetchFiles(filepaths);
+            std::vector<std::pair<const CategoryConfig*, fs::path>> deferredLoads;
+
+            // How many there are to load, so each line can say how far it has got
+            const std::size_t total = CountLoads(filepaths);
+            std::size_t started = 0;
+            if (total > 0) {
+                std::cout << "[BATCHLOADER] " << total << " asset" << (total == 1 ? "" : "s") << " to load from " << directory << std::endl;
+            }
+
+            auto load = [&](const CategoryConfig& cat, const fs::path& filepath) {
+                const fs::path metaPath = BuildMetaPath(filepath, cat);
+                std::cout << "[BATCHLOADER] Loading " << ++started << "/" << total << ": " << metaPath << std::endl;
+                cat.loader(filepath, metaPath);
+            };
 
             for (const auto& filepath : filepaths) {
-                std::string filename = filepath.filename().string();
-
                 for (const auto& cat : GetInstance().m_categories) {
-
-                    std::string ext = filepath.extension().string();
-                    bool matchesExt = std::any_of(cat.sourceExtensions.begin(), cat.sourceExtensions.end(),
-                        [&ext](const std::string& validExt) {
-                            return EqualIgnoreCase(ext, validExt);
-                        });
-
-                    if (matchesExt) {
-                        if (cat.isDeferred) {
-                            deferredLoads.push_back({ cat, filepath });
-                        }
-                        else {
-                            fs::path metaPath = BuildMetaPath(filepath, cat);
-                            if (cat.loader) {
-                                std::cout << "[BATCHLOADER] Loading: " << metaPath << std::endl;
-                                cat.loader(filepath, metaPath);
-                            }
-                        }
-                    }
+                    if (!cat.loader || !Matches(filepath, cat)) continue;
+                    if (cat.isDeferred) deferredLoads.push_back({ &cat, filepath });
+                    else load(cat, filepath);
                 }
             }
-
-            for (const auto& [cat, filepath] : deferredLoads) {
-                fs::path metaPath = BuildMetaPath(filepath, cat);
-                if (cat.loader) {
-                    std::cout << "[BATCHLOADER] Loading: " << metaPath << std::endl;
-                    cat.loader(filepath, metaPath);
-                }
-            }
-
-            if (isAsyncPending) {
-                while (isAsyncPending()) {}
-            }
+            for (const auto& [cat, filepath] : deferredLoads) load(*cat, filepath);
         }
 
         static void ReloadDirectory(const fs::path& directory)
@@ -184,6 +182,32 @@ namespace gbe {
                 }
             }
             return filepaths;
+        }
+
+        // The loads LoadAssetsFromDirectory will make: one for every file and every category that has a loader for it
+        static std::size_t CountLoads(const std::vector<fs::path>& filepaths) {
+            std::size_t count = 0;
+            for (const auto& filepath : filepaths) {
+                for (const auto& cat : GetInstance().m_categories) {
+                    if (cat.loader && Matches(filepath, cat)) ++count;
+                }
+            }
+            return count;
+        }
+
+        static void PrefetchFiles(const std::vector<fs::path>& filepaths) {
+            for (const auto& filepath : filepaths) {
+                for (const auto& cat : GetInstance().m_categories) {
+                    if (cat.prefetch && Matches(filepath, cat)) cat.prefetch(filepath);
+                }
+            }
+        }
+
+        // Is this one of the category's files? Extensions are compared ignoring case.
+        static bool Matches(const fs::path& filepath, const CategoryConfig& cat) {
+            const std::string ext = filepath.extension().string();
+            return std::any_of(cat.sourceExtensions.begin(), cat.sourceExtensions.end(),
+                [&ext](const std::string& validExt) { return EqualIgnoreCase(ext, validExt); });
         }
 
         static fs::path BuildMetaPath(const fs::path& sourcePath, const CategoryConfig& cat) {

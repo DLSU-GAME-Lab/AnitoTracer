@@ -1,6 +1,7 @@
 #include "SceneTLAS.hpp"
 #include "../../RenderData.hpp"
 #include "Models/ModelManager.hpp"
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -118,6 +119,32 @@ namespace Diligent {
         m_pDevice->CreateBuffer(InstBuffDesc, nullptr, &m_pInstanceBuffer);
     }
 
+    namespace {
+        // Nothing of it is drawn, so rays don't see it either
+        bool IsEmpty(const ModelRenderInstance& instance)
+        {
+            return instance.OpaqueSubmeshIndices.empty() && instance.TransparentSubmeshIndices.empty()
+                && instance.TransmissiveSubmeshIndices.empty();
+        }
+
+        // True when rays have to judge its triangles: it has a cutout or glass
+        bool HasAlpha(const ModelRenderInstance& instance, bool transmissionIsGlass)
+        {
+            // Some of its submeshes are glass to rays because light goes through them (only where the renderer draws them
+            // as glass; and a transmission override makes its submeshes glass, like the alpha override does)
+            const bool transmissionGlass = transmissionIsGlass && instance.TransmissionEnabled
+                && (instance.ModelData->HasTransmission || instance.AnyOverrideTransmission);
+            return instance.ModelData->HasAlphaGeometry || instance.AnyOverrideAlpha || transmissionGlass;
+        }
+    }
+
+    bool SceneTLAS::HoldsAlphaGeometry(const RenderData& renderData, bool transmissionIsGlass)
+    {
+        return std::any_of(renderData.Models.begin(), renderData.Models.end(), [transmissionIsGlass](const ModelRenderInstance& instance) {
+            return instance.ModelData && !IsEmpty(instance) && HasAlpha(instance, transmissionIsGlass);
+        });
+    }
+
     void SceneTLAS::Build(IDeviceContext* pContext, const RenderData& renderData, bool transmissionIsGlass)
     {
         if (!m_pTLAS) return;
@@ -143,14 +170,7 @@ namespace Diligent {
                 ModelManager::GetInstance().BuildBLAS(modelInstance.ModelData);
             }
 
-            if (!modelInstance.ModelData->pBLAS || (modelInstance.OpaqueSubmeshIndices.empty() && modelInstance.TransparentSubmeshIndices.empty()
-                && modelInstance.TransmissiveSubmeshIndices.empty()))
-                continue;
-
-            // Some of its submeshes are glass to rays because light goes through them (only where the renderer draws them
-            // as glass; and a transmission override makes its submeshes glass, like the alpha override does)
-            const bool transmissionGlass = transmissionIsGlass && modelInstance.TransmissionEnabled
-                && (modelInstance.ModelData->HasTransmission || modelInstance.AnyOverrideTransmission);
+            if (!modelInstance.ModelData->pBLAS || IsEmpty(modelInstance)) continue;
 
             TLASBuildInstanceData tlasInst{};
 
@@ -183,7 +203,7 @@ namespace Diligent {
 
             Instances.push_back(tlasInst);
             if (!modelInstance.TransparentSubmeshIndices.empty() || (transmissionIsGlass && !modelInstance.TransmissiveSubmeshIndices.empty())) hasGlass = true;
-            if (modelInstance.ModelData->HasAlphaGeometry || modelInstance.AnyOverrideAlpha || transmissionGlass) hasAlphaGeometry = true;
+            if (HasAlpha(modelInstance, transmissionIsGlass)) hasAlphaGeometry = true;
         }
 
         // An empty build would pass a null pInstances; the previous frame's TLAS stays valid instead

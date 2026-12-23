@@ -25,6 +25,9 @@
 #include "ScriptRegistry.hpp"
 #include "ScriptModule.hpp"
 #include "ScriptBuildDriver.hpp"
+#include "ThreadManager.hpp"
+#include "AssetJobLoader.hpp"
+#include "Asset/ProjectSceneLoadManager.hpp"
 
 #include "AppConfig.hpp"
 #include "AppState.hpp"
@@ -56,8 +59,35 @@ using namespace Diligent;
 static AnitoTracer_App* g_pAppInstance = nullptr;
 
 #if PLATFORM_WIN32
+// The messages that arrive while the main thread waits for another one and that must not get lost.
+// Input isn't among them: it stays in the queue until the main thread asks for it.
+static bool IsKeptForLater(UINT message)
+{
+    switch (message)
+    {
+    case WM_SIZE:
+    case WM_ACTIVATE:
+    case WM_ACTIVATEAPP:
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+    case WM_INPUTLANGCHANGE:
+        return true;
+    default:
+        return false;
+    }
+}
+
 LRESULT CALLBACK EngineWindowProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
+    // Another thread is using the engine and ImGui, and this one waits for it: handle the message in the next frame
+    ThreadManager& threads = ThreadManager::GetInstance();
+    if (!threads.HasEngineAccess())
+    {
+        if (IsKeptForLater(message))
+            threads.PostToMainThread("window message", [=] { EngineWindowProc(hWnd, message, wParam, lParam); });
+        return DefWindowProc(hWnd, message, wParam, lParam);
+    }
+
     if (message == WM_LBUTTONDOWN)
     {
         CursorManager::GetInstance().OnMouseButtonDown();
@@ -120,6 +150,25 @@ bool AnitoTracer_App::Initialize(HINSTANCE hInstance, int nCmdShow)
 
     SubscribeToStandardEvents();
 
+    // Before anything that might hand work to another thread. This thread becomes the main thread.
+    ThreadManager::GetInstance().Initialize(0, !AppConfig::single_thread);
+
+    // The project and scene files are read and parsed on the job threads while the window and the device are made;
+    // InitManagers applies them, project first. They go first: they are small, and everything else waits for them.
+    if (!AppConfig::entry_project.empty()) {
+        m_StartupLoads.push_back(ProjectLoader::BeginLoadProject(AppConfig::entry_project));
+    }
+    if (!AppConfig::entry_scene.empty()) {
+        m_StartupLoads.push_back(ProjectLoader::BeginLoadSceneFile(AppConfig::entry_scene));
+    }
+
+    // The models' files are read and their textures decoded on the job threads meanwhile too.
+    // The same paths InitManagers loads from, so what is prepared here is what it finds.
+    AssetPipeline::PrefetchFolder("Assets");
+    if (!AppConfig::entry_project.empty()) {
+        AssetPipeline::PrefetchFolder(std::filesystem::absolute(AppConfig::entry_project).lexically_normal().parent_path());
+    }
+
     if (!InitWindow(hInstance, nCmdShow)) return false;
     if (!InitEngine()) return false;
 
@@ -156,6 +205,9 @@ bool AnitoTracer_App::Initialize(void* hInstance, int nCmdShow, const std::vecto
         }
         else if ((args[i] == "--renderer" || args[i] == "-renderer") && (i + 1 < args.size())) {
             AppConfig::renderer= std::stoi(args[++i]); // Read the path and skip to next token
+        }
+        else if (args[i] == "--single-thread" || args[i] == "-single-thread") {
+            AppConfig::single_thread = true;
         }
     }
 
@@ -276,7 +328,35 @@ void AnitoTracer_App::SubscribeToStandardEvents()
         this
     );
 
+    m_OnThreadFailedSub = ScopedSubscription::Create<ThreadEventArgs>(
+        EVENT_THREAD_FAILED,
+        &AnitoTracer_App::HandleThreadFailed,
+        this
+    );
 
+    m_OnJobFailedSub = ScopedSubscription::Create<JobEventArgs>(
+        EVENT_JOB_FAILED,
+        &AnitoTracer_App::HandleJobFailed,
+        this
+    );
+
+    m_OnAssetLoadFailedSub = ScopedSubscription::Create<AssetLoadEventArgs>(
+        EVENT_ASSET_LOAD_FAILED,
+        &AnitoTracer_App::HandleAssetLoadFailed,
+        this
+    );
+
+    m_OnProjectLoadFailedSub = ScopedSubscription::Create<FileLoadEventArgs>(
+        EVENT_PROJECT_LOAD_FAILED,
+        &AnitoTracer_App::HandleFileLoadFailed,
+        this
+    );
+
+    m_OnSceneLoadFailedSub = ScopedSubscription::Create<FileLoadEventArgs>(
+        EVENT_SCENE_LOAD_FAILED,
+        &AnitoTracer_App::HandleFileLoadFailed,
+        this
+    );
 }
 
 void AnitoTracer_App::InitManagers()
@@ -289,10 +369,11 @@ void AnitoTracer_App::InitManagers()
 
     ScriptRegistry::GetInstance().Initialize();
 
-    if (AppConfig::entry_project.size() > 0)
-        ProjectLoader::LoadProject(AppConfig::entry_project);
-    if (AppConfig::entry_scene.size() > 0)
-        HierarchyManager::GetInstance().LoadScene(AppConfig::entry_scene);
+    // Applied here, where they always were: after the shaders, the assets folder and the scripts are ready
+    for (const std::uint64_t id : m_StartupLoads) {
+        ProjectLoader::WaitForLoad(id);
+    }
+    m_StartupLoads.clear();
 
     ObjectFactory& objFactory = ObjectFactory::GetInstance();
     m_MainCam = objFactory.CreateRootCameraObject("Main Camera");
@@ -315,6 +396,10 @@ void AnitoTracer_App::OnResize(short width, short height)
 
 void AnitoTracer_App::OnDestroy()
 {
+    // The window is about to go, and frames may still be on their way to it. The driver waits a second for those it can't
+    // show any more.
+    ThreadManager::GetInstance().WaitFor(EngineThread::Render);
+    if (m_pDevice) m_pDevice->IdleGPU();
     m_AppRunning = false;
 }
 
@@ -345,6 +430,11 @@ void AnitoTracer_App::Update()
 
     if (!m_AppRunning) return;
 
+    // Work and events handed over by other threads
+    ThreadManager::GetInstance().PumpMainThread();
+    // Applies a project or scene file that a job thread has finished reading, one a frame
+    ProjectSceneLoadManager::GetInstance().Pump();
+
     const auto projectDirectory = ProjectLoader::GetCurrentProjectDir();
     // Drive the live-script pipeline from the editor update: discover source, build generated C++,
     // then poll the module so successful builds become active without restarting the editor.
@@ -357,13 +447,12 @@ void AnitoTracer_App::Update()
         : projectDirectory / "Library" / "Scripts" / "Scripts.dll");
     ScriptModule::GetInstance().Poll();
 
-    const auto& SCDesc = m_pSwapChain->GetDesc();
+    const SwapChainDesc SCDesc = RendererManager::GetInstance().GetBackBufferDesc();
     GUIManager& imguiManager = GUIManager::GetInstance();
 
     if (!imguiManager.IsInitialized() && SCDesc.Width > 0 && SCDesc.Height > 0)
     {
         imguiManager.Initialize(m_pDevice, SCDesc, m_NativeWindow);
-        RendererManager::GetInstance().InitializePipelines();
 
         imguiManager.RegisterViewportPanels(
             [this]() { return m_pGameTarget ? m_pGameTarget->GetSRV() : nullptr; },
@@ -444,7 +533,7 @@ void AnitoTracer_App::Update()
     }
     if (AppState::isPlaying){
         HierarchyManager::GetInstance().DispatchEvent<UpdateTrigger>(0.016f); //test delta frame
-        HierarchyManager::GetInstance().DispatchEvent<OnGUI_Release>(deltaTime);
+        imguiManager.DrawGameUI(deltaTime);
         {
             const auto& physicsSettings = ProjectLoader::GetProjectSettings().physics;
             const glm::vec3 desiredGravity = physicsSettings.gravity_enabled
@@ -466,66 +555,58 @@ void AnitoTracer_App::Render()
 {
     EventSystem::DispatchTo(EVENT_RENDER_START, std::make_unique<EventArgs>());
 
-    RenderData renderData;
-    HierarchyManager::GetInstance().GetMainCameraMatrices(renderData.ViewMatrix, renderData.ProjectionMatrix);
-    HierarchyManager::GetInstance().GatherRenderModels(renderData.Models, ProjectLoader::GetProjectSettings().materials);
-    HierarchyManager::GetInstance().GatherLightData(renderData.Lights, ProjectLoader::GetProjectSettings().physical_lights);
-    GatherParticleBatches(renderData.Particles);
+    HierarchyManager& hierarchy = HierarchyManager::GetInstance();
+    GUIManager& gui = GUIManager::GetInstance();
 
-    const auto& SCDesc = m_pSwapChain->GetDesc();
+    // Everything the Render thread needs is copied into the frame: the scene moves on while it draws
+    RenderFrame frame;
+    frame.Settings = ProjectLoader::GetProjectSettings();
+    frame.TAA = UserSettings::GetInstance().GetTAASettings();
+
+    RenderData renderData;
+    hierarchy.GetMainCameraMatrices(renderData.ViewMatrix, renderData.ProjectionMatrix);
+    hierarchy.GatherRenderModels(renderData.Models, frame.Settings.materials);
+    hierarchy.GatherLightData(renderData.Lights, frame.Settings.physical_lights);
+    GatherParticleBatches(renderData.Particles);
 
     if (AppState::isReleaseBuild)
     {
-        RendererManager::GetInstance().RenderFrame(renderData);
-        //For testing
-        //HandleObjectPicking(SCDesc, renderData);
+        frame.Views.push_back({ RenderViewKind::Game, nullptr, std::move(renderData) });
     }
     else
     {
-        GUIManager& gui = GUIManager::GetInstance();
-
         // Views whose panel is closed, collapsed or behind another dock tab aren't rendered
-        if (gui.IsGameViewportShown()) {
-            RendererManager::GetInstance().RenderGameView(m_pGameTarget, renderData);
-        }
-
-        RenderData editorRenderData;
-        const bool editorShown = gui.IsEditorViewportShown();
-        if (editorShown) {
-            HierarchyManager::GetInstance().GetEditorCameraMatrices(editorRenderData.ViewMatrix, editorRenderData.ProjectionMatrix);
+        if (gui.IsEditorViewportShown()) {
+            RenderData editorRenderData;
+            hierarchy.GetEditorCameraMatrices(editorRenderData.ViewMatrix, editorRenderData.ProjectionMatrix);
             editorRenderData.Models = renderData.Models;
             editorRenderData.Lights = renderData.Lights;
             editorRenderData.Particles = renderData.Particles;
 
-            if (ProjectLoader::GetProjectSettings().debug.show_physics_collider_wireframes) {
+            if (frame.Settings.debug.show_physics_collider_wireframes) {
                 editorRenderData.DebugLines = PhysicsEngine::GetInstance().Get().GetDebugLines();
             }
 
-            HierarchyManager::GetInstance().GatherAudioZoneDebugLines(editorRenderData.DebugLines);
+            hierarchy.GatherAudioZoneDebugLines(editorRenderData.DebugLines);
 
-            HierarchyManager::GetInstance().GatherAudioReverbDebugLines(editorRenderData.DebugLines);
-        
-            RendererManager::GetInstance().RenderEditorView(m_pEditorTarget, editorRenderData);
+            hierarchy.GatherAudioReverbDebugLines(editorRenderData.DebugLines);
+
+            HandleObjectPicking(editorRenderData);
+            frame.Views.push_back({ RenderViewKind::Editor, m_pEditorTarget, std::move(editorRenderData) });
         }
-
-        // Clear the main window backbuffer so ImGui has a clean background
-        ITextureView* pBackBufferRTV = m_pSwapChain->GetCurrentBackBufferRTV();
-        ITextureView* pDefaultDSV = m_pSwapChain->GetDepthBufferDSV();
-        const float clearColor[] = { 0.1f, 0.1f, 0.1f, 1.0f };
-        m_pImmediateContext->SetRenderTargets(1, &pBackBufferRTV, pDefaultDSV, Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-        m_pImmediateContext->ClearRenderTarget(pBackBufferRTV, clearColor, Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-        m_pImmediateContext->ClearDepthStencil(pDefaultDSV, Diligent::CLEAR_DEPTH_FLAG, 1.0f, 0, Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-
-        if (editorShown) HandleObjectPicking(SCDesc, editorRenderData);
+        if (gui.IsGameViewportShown()) {
+            frame.Views.insert(frame.Views.begin(), { RenderViewKind::Game, m_pGameTarget, std::move(renderData) });
+        }
     }
 
-    GUIManager::GetInstance().Render(m_pImmediateContext);
-    m_pSwapChain->Present(1);
+    frame.DrawOver = gui.FinishFrame();
+    frame.WaitUntilDrawn = gui.MustWaitUntilDrawn();
+    RendererManager::GetInstance().SubmitFrame(std::move(frame));
 
     EventSystem::DispatchTo(EVENT_RENDER_END, std::make_unique<EventArgs>());
 }
 
-void AnitoTracer_App::HandleObjectPicking(const SwapChainDesc& SCDesc, const RenderData& renderData)
+void AnitoTracer_App::HandleObjectPicking(const RenderData& renderData)
 {
     auto& gui = GUIManager::GetInstance();
 
@@ -586,11 +667,32 @@ void AnitoTracer_App::HandleStopPlay(const gbe::EventArgs *args)
     // Reload the scene from disk to discard any changes made during play.
     std::filesystem::path scenePath = ProjectLoader::GetCurrentSceneFile();
     if (!scenePath.empty())
-        HierarchyManager::GetInstance().LoadScene(scenePath);
+        ProjectLoader::LoadSceneFile(scenePath);
     else
         std::cerr << "You're supposed to have a scene before being able to play." << std::endl;
 
     AudioManager::GetInstance().ClearAudio();
+}
+
+void AnitoTracer_App::HandleThreadFailed(const ThreadEventArgs* args)
+{
+    std::cerr << "[Threading] Thread '" << args->threadName << "' failed: " << args->error << std::endl;
+}
+
+void AnitoTracer_App::HandleJobFailed(const JobEventArgs* args)
+{
+    std::cerr << "[Threading] Job '" << args->jobName << "' failed on " << args->threadName << ": " << args->error << std::endl;
+}
+
+void AnitoTracer_App::HandleAssetLoadFailed(const AssetLoadEventArgs* args)
+{
+    std::cerr << "[Assets] Loading " << args->assetType << " '" << args->assetName << "' failed: " << args->error << std::endl;
+}
+
+void AnitoTracer_App::HandleFileLoadFailed(const FileLoadEventArgs* args)
+{
+    std::cerr << "[Loading] " << (args->kind == LoadFileKind::Project ? "Project" : "Scene") << " '" << args->path
+        << "' failed: " << args->error << std::endl;
 }
 
 void AnitoTracer_App::HandleWindowResizeEvent(const WindowResizeArgs* args)
@@ -603,6 +705,12 @@ void AnitoTracer_App::HandleWindowResizeEvent(const WindowResizeArgs* args)
 
 void AnitoTracer_App::Shutdown()
 {
+    // Before anything is torn down: queued jobs finish and no other thread is left using the engine.
+    // The loader first: what it has prepared but not committed is dropped, not made into GPU objects now.
+    ProjectSceneLoadManager::GetInstance().Shutdown();
+    AssetJobLoader::GetInstance().Shutdown();
+    ThreadManager::GetInstance().Shutdown();
+
 	HierarchyManager::GetInstance().Clear();
 
     if (m_pImmediateContext) m_pImmediateContext->Flush();

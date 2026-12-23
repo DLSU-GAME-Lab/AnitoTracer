@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 #include <string>
@@ -41,7 +43,7 @@
 
 namespace Diligent {
 
-    class ImGuiImplDiligent;
+    class UIRenderer;
 
     class GUIManager
     {
@@ -49,9 +51,18 @@ namespace Diligent {
         static GUIManager& GetInstance();
 
         void Initialize(IRenderDevice* pDevice, const SwapChainDesc& SCDesc, NativeWindow nativeWindow);
-        void NewFrame(Uint32 width, Uint32 height, SURFACE_TRANSFORM transform);
-        void DrawUI(bool& appRunning);
-        void Render(IDeviceContext* pContext);
+
+        // The UI's part of a frame, in this order. Main calls them; each has the engine thread it names do the work and
+        // waits for it, because panels and scripts use the scene itself (see UIRenderer).
+        void NewFrame(Uint32 width, Uint32 height, SURFACE_TRANSFORM transform); // Main itself: the input is its own
+        void DrawUI(bool& appRunning);                                           // UI: the editor's panels
+        void DrawGameUI(float deltaTime);                                        // Game UI: scripts' "on GUI", while the game plays
+        // UI, or Game UI in a build without the editor: ends the frame. Returns what draws it on the Render thread; empty
+        // if no frame was begun
+        std::function<void(IDeviceContext*)> FinishFrame();
+        // True when the main thread has to wait until the finished frame is drawn, because drawing it changes ImGui's textures
+        bool MustWaitUntilDrawn() const;
+
         void Shutdown();
 
         void InitializeDefaultPanels();
@@ -137,7 +148,7 @@ namespace Diligent {
         GUIManager(const GUIManager&) = delete;
         GUIManager& operator=(const GUIManager&) = delete;
 
-        std::unique_ptr<ImGuiImplDiligent> m_pImGuiRenderer;
+        std::unique_ptr<UIRenderer> m_pImGuiRenderer;
 
         //Cache ref for laters
         HierarchyPanel* m_pHierarchyPanel = nullptr;
@@ -173,6 +184,13 @@ namespace Diligent {
         bool m_IsGameViewportFocused = false;
         bool m_FrameStarted = false;
 
+        // EVENT_UI_DRAWN and EVENT_GAME_UI_DRAWN: the frame that is being built, and the time each thread spent on it so far
+        std::uint64_t m_FrameNumber = 0;
+        double m_PanelSeconds = 0.0;
+        double m_GameUISeconds = 0.0;
+        bool m_HasGameUI = false; // DrawGameUI was called for this frame
+
+        void DrawPanels(bool& appRunning);
         void GetScriptViewport(ImVec2& pos, ImVec2& size) const;
     };
 

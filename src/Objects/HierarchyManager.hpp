@@ -173,7 +173,10 @@ public:
     // editor, before anything reads the hierarchy. Does not record undo steps.
     void SyncSubMeshNodes();
 
+    // Reads the file on this thread and makes it the hierarchy.
     void LoadScene(std::filesystem::path filepath);
+    // Makes a scene that was read already the hierarchy (ProjectSceneLoadManager reads on a job thread). Main thread.
+    void LoadScene(std::filesystem::path filepath, gbe::SerializedData&& data);
     void CreateNewScene();
     std::filesystem::path GetCurrentScene();
     std::filesystem::path GetSceneFile() const { return m_sceneFile; }

@@ -10,15 +10,11 @@
 #include "FileDialogue.hpp"
 #include "HierarchyManager.hpp"
 #include "ProjectSettings.hpp"
+#include "ProjectSceneLoadManager.hpp"
 
 #include <iostream>
 
 class ProjectLoader {
-	struct ProjectInfo {
-		std::string entryscene;
-		ProjectSettings settings;
-	};
-
 	inline static std::filesystem::path currentProjectDir;
 	inline static std::filesystem::path currentSceneFile;
 	inline static std::filesystem::path currentProjectFile;
@@ -32,6 +28,8 @@ class ProjectLoader {
 	inline static bool hasSavedSceneData = false;
 
 public:
+	using LoadRequestId = ProjectSceneLoadManager::RequestId;
+
 	inline static std::filesystem::path GetCurrentProjectDir() { return currentProjectDir; }
 	inline static std::filesystem::path GetCurrentSceneFile() { return currentSceneFile; }
 	inline static std::filesystem::path GetCurrentProjectFile() { return currentProjectFile; }
@@ -191,31 +189,40 @@ public:
 		pendingNewScene = false;
 	}
 
+	// Loads the project file and its entry scene. The files are read on a job thread (ProjectSceneLoadManager); the call
+	// returns once they are applied.
 	static inline void LoadProject(std::filesystem::path path) {
-		ProjectInfo newinfo;
-
 		if(path.empty()) return;
 
 		path = std::filesystem::absolute(path).lexically_normal();
-		if (!gbe::Parser::PopulateClass(newinfo, path)) {
-			return;
-		}
+		ProjectSceneLoadManager::GetInstance().LoadProject(path, MakeLoadHandlers(true));
+	}
 
-		if (path != currentProjectFile && !currentProjectFile.empty() && !SaveProject()) {
-			return;
-		}
+	// Loads a scene file into the hierarchy without making it the current scene: the current scene file and the state
+	// that decides whether the scene is dirty stay as they were. For reloading the current scene after play and for
+	// scene changes at runtime.
+	static inline void LoadSceneFile(const std::filesystem::path& path) {
+		if (path.empty()) return;
+		ProjectSceneLoadManager::GetInstance().LoadScene(path, MakeLoadHandlers(false));
+	}
 
-		currentProjectDir = path.parent_path();
-		currentSceneFile = std::filesystem::absolute(currentProjectDir / newinfo.entryscene).lexically_normal();
-		currentProjectFile = path;
-		projectEntryScene = newinfo.entryscene;
-		projectSettings = newinfo.settings;
-		AudioManager::GetInstance().ApplyVolumes(projectSettings.audio.master_volume, 
-			projectSettings.audio.bgm_volume, projectSettings.audio.sfx_volume); // Apply saved volumes on load
+	// The same two, started now and applied later: the file is read in the background and the call returns at once.
+	// WaitForLoad applies it (main thread). Requests are applied in the order they were made.
+	static inline LoadRequestId BeginLoadProject(std::filesystem::path path) {
+		if (path.empty()) return ProjectSceneLoadManager::kNoRequest;
 
-		AssetPipeline::IncludeProjectFolder(currentProjectDir);
-		LoadSceneNow(currentSceneFile);
-		
+		path = std::filesystem::absolute(path).lexically_normal();
+		return ProjectSceneLoadManager::GetInstance().BeginProjectLoad(path, MakeLoadHandlers(true));
+	}
+
+	static inline LoadRequestId BeginLoadSceneFile(std::filesystem::path path) {
+		if (path.empty()) return ProjectSceneLoadManager::kNoRequest;
+		return ProjectSceneLoadManager::GetInstance().BeginSceneLoad(std::move(path), MakeLoadHandlers(false));
+	}
+
+	// True if the request completed
+	static inline bool WaitForLoad(LoadRequestId id) {
+		return id != ProjectSceneLoadManager::kNoRequest && ProjectSceneLoadManager::GetInstance().Wait(id);
 	}
 
 private:
@@ -242,8 +249,53 @@ private:
 	}
 
 	inline static void LoadSceneNow(const std::filesystem::path& path) {
+		ProjectSceneLoadManager::GetInstance().LoadScene(path.lexically_normal(), MakeLoadHandlers(true));
+	}
+
+	// What applying a file that ProjectSceneLoadManager has read means here. Called on the main thread. With
+	// trackAsCurrentScene the scene becomes the current scene and the dirty tracking starts from it.
+	inline static ProjectSceneLoadManager::Handlers MakeLoadHandlers(bool trackAsCurrentScene) {
+		ProjectSceneLoadManager::Handlers handlers;
+		handlers.applyProject = [](const std::filesystem::path& file, ProjectInfo&& info) {
+			return ApplyProjectInfo(file, std::move(info));
+		};
+		if (trackAsCurrentScene) {
+			handlers.applyScene = [](const std::filesystem::path& file, gbe::SerializedData&& data) {
+				ApplyCurrentScene(file, std::move(data));
+			};
+		}
+		else {
+			handlers.applyScene = [](const std::filesystem::path& file, gbe::SerializedData&& data) {
+				HierarchyManager::GetInstance().LoadScene(file, std::move(data));
+			};
+		}
+		handlers.sceneFailed = [](const std::filesystem::path&, const std::string&) {
+			// The hierarchy is as it was. An editor with no camera is the one thing it must not be left with
+			HierarchyManager::GetInstance().EnsureEditorCameraExists();
+		};
+		return handlers;
+	}
+
+	inline static bool ApplyProjectInfo(const std::filesystem::path& path, ProjectInfo&& info) {
+		if (path != currentProjectFile && !currentProjectFile.empty() && !SaveProject()) {
+			return false;
+		}
+
+		currentProjectDir = path.parent_path();
+		currentSceneFile = std::filesystem::absolute(currentProjectDir / info.entryscene).lexically_normal();
+		currentProjectFile = path;
+		projectEntryScene = info.entryscene;
+		projectSettings = info.settings;
+		AudioManager::GetInstance().ApplyVolumes(projectSettings.audio.master_volume,
+			projectSettings.audio.bgm_volume, projectSettings.audio.sfx_volume); // Apply saved volumes on load
+
+		AssetPipeline::IncludeProjectFolder(currentProjectDir);
+		return true;
+	}
+
+	inline static void ApplyCurrentScene(const std::filesystem::path& path, gbe::SerializedData&& data) {
 		currentSceneFile = path.lexically_normal();
-		HierarchyManager::GetInstance().LoadScene(currentSceneFile);
+		HierarchyManager::GetInstance().LoadScene(currentSceneFile, std::move(data));
 		savedSceneData = HierarchyManager::GetInstance().Serialize();
 		hasSavedSceneData = true;
 	}

@@ -1,9 +1,28 @@
 #pragma once
 #include "ModelStructs.hpp"
 #include "SceneGeometryPool.hpp"
-#include "AssetLoading/AssetLoader.hpp"
+#include "AnimeMeshData.hpp"
+#include "AssetJobLoader.hpp"
+#include "AsyncAssetLoader.hpp"
 
-class ModelManager : public gbe::AssetLoader<Model> {
+#include <functional>
+#include <mutex>
+#include <span>
+
+// A model's file read and its meshes converted: everything ModelManager needs to make the model that is not a GPU object
+struct PreparedModel {
+    std::string fullPath;
+    std::string modelDir;                       // with the trailing slash
+    std::unique_ptr<Assimp::Importer> importer; // owns the scene
+    const aiScene* scene = nullptr;
+    std::unique_ptr<Model> model;               // submeshes, bounds and collision data
+    std::vector<Vertex> vertices;
+    std::vector<Uint32> indices;
+    std::vector<AnimeVertexData> animeData;
+};
+
+// Load, Prefetch and the cache of models come from AsyncAssetLoader; Prepare and Commit below are a model's two halves.
+class ModelManager : public AsyncAssetLoader<Model, PreparedModel> {
 public:
     static ModelManager& GetInstance() {
         static ModelManager instance;
@@ -15,9 +34,9 @@ public:
     // isRayTracingEnabled dictates if BLAS building and buffer RT flags are applied.
     void Initialize(IRenderDevice* pDevice, IDeviceContext* mContext, bool isRayTracingEnabled = false);
 
-    // Returns a pointer to the cached model, or loads it if not present.
-    // Creates standard buffers but defers Ray Tracing BLAS generation.
-    Model* LoadModel(const std::string& filepath);
+    // Returns a pointer to the cached model, or loads it if not present; null if it can't be loaded.
+    // Prefetch needs no device, so it may come before Initialize; this does.
+    Model* LoadModel(const std::string& filepath) { return Load(filepath); }
 
     // Hardware Ray Tracing stage: Builds the Bottom-Level Acceleration Structure (BLAS)
     // Call this after loading if the model will be used in a ray tracing pipeline.
@@ -46,13 +65,65 @@ public:
     // Every loaded model's geometry and material textures in the form ray hits read them (shaded reflections)
     SceneGeometryPool& GetSceneGeometryPool() { return m_ScenePool; }
 
+protected:
+    // Reads the file and converts its meshes; in the background it also has the textures decoded by other jobs
+    PreparedModel Prepare(const std::string& filepath, PrepareMode mode) override;
+    // Makes the materials' textures, the buffers and, with ray tracing on, the BLAS
+    std::unique_ptr<Model> Commit(const std::string& filepath, PreparedModel&& prepared) override;
+
 private:
-    ModelManager() = default;
+    ModelManager() : AsyncAssetLoader(ASSETTYPE_MODEL) {}
     ~ModelManager() { ClearCache(); }
     ModelManager(const ModelManager&) = delete;
     ModelManager& operator=(const ModelManager&) = delete;
 
     void LoadDefaultWhite();
+
+    // ---- Textures are loaded in two halves as well, straight through AssetJobLoader: they are parts of a model, asked for
+    // by the job that reads it, and one file can become different textures. ----
+
+    // A texture file, read and decoded, ready to become a GPU texture
+    struct DecodedTexture {
+        std::string cacheKey;                       // what the texture is stored and found under
+        std::string label;                          // for messages
+        RefCntAutoPtr<ITextureLoader> loader;       // the image as the file has it (null if it could not be read), or...
+        std::vector<std::vector<Uint8>> levels;     // ...a normal map made from a height map: RGBA8, one entry per mip
+        Uint32 width = 0;                           // of the first level
+        Uint32 height = 0;
+        bool hasCutout = false;                     // has see-through texels (see HasCutoutAlpha)
+    };
+
+    // What a material can give a texture slot, and whether the texture holds colors (gamma encoded)
+    struct TextureSlot {
+        aiTextureType type;
+        bool srgb;
+    };
+    enum class MaterialSlot { BaseColor, MetallicRoughness, Normal, Occlusion, Emissive };
+    static std::span<const TextureSlot> SlotTypes(MaterialSlot slot);
+
+    // Safe on any thread
+    static DecodedTexture DecodeTextureFile(const std::string& filepath, bool isSRGB);
+    static DecodedTexture DecodeTextureMemory(const void* data, size_t size, const std::string& name, bool isSRGB);
+    static DecodedTexture DecodeBumpFile(const std::string& path, float bumpScale);
+    static void BuildNormalMapLevels(ITextureLoader* pHeight, float bumpScale, DecodedTexture& decoded);
+    void RequestMaterialTextures(const aiScene* pScene, const std::string& modelPath, const std::string& modelDir);
+    bool RequestTextureOfType(const aiScene* pScene, const std::string& modelPath, aiMaterial* material, aiTextureType type,
+        const std::string& modelDir, bool isSRGB);
+    void RequestBumpTexture(const aiScene* pScene, const std::string& modelPath, aiMaterial* material, const std::string& modelDir);
+    void RequestTexture(const std::string& cacheKey, const std::string& label, std::function<DecodedTexture()> decode);
+    bool IsTextureKnown(const std::string& cacheKey);
+
+    // Main thread only
+    // Makes the texture of a decoded image and caches it under its own key and requestKey. Null if it could not be made.
+    ITextureView* CommitTexture(DecodedTexture&& decoded, const std::string& requestKey);
+    RefCntAutoPtr<ITexture> CreateTextureFromLevels(const DecodedTexture& decoded);
+    ITextureView* FindTexture(const std::string& cacheKey) const;
+    // True if a prefetching job asked for (or the main thread already made) this texture; waits until it is made
+    bool WaitForTexture(const std::string& cacheKey);
+
+    // A material's texture for one use: the first of the kinds SlotTypes lists that the material has and that loads
+    ITextureView* LoadSlotTexture(const aiScene* pScene, const std::string& modelPath, aiMaterial* material,
+        const std::string& modelDir, bool& outHasProperty, MaterialSlot slot);
 
     // A material's texture of one kind: a file next to the model, or an image embedded in it (GLB files, glTF data
     // URIs), which assimp names "*0", "*1" and so on. modelPath tells embedded images of different models apart.
@@ -62,17 +133,11 @@ private:
     // An image stored inside the model file as PNG or JPEG data. name keeps it apart from the other images in the cache.
     ITextureView* LoadEmbeddedTexture(const aiTexture* pEmbedded, const std::string& name, bool isSRGB);
 
-    // Creates the texture a loader prepared, notes whether it has gaps (HasCutoutAlpha) and caches it under cacheKey
-    ITextureView* FinishTexture(ITextureLoader* pLoader, std::string cacheKey, const std::string& label);
-
     // A material's bump texture (OBJ's map_bump / bump, in assimp's "height" slot). Some models put a normal map there,
     // others a height map. A normal map is loaded like any other; a height map, told apart by being gray, is turned into
     // the normal map the shaders read.
     ITextureView* LoadBumpTexture(const aiScene* pScene, const std::string& modelPath, aiMaterial* material,
         const std::string& modelDir, bool& outHasProperty);
-
-    // The normal map of the height map a loader has read (RGBA8, gray). bumpScale: the material's bump multiplier.
-    ITextureView* CreateNormalMapFromHeight(ITextureLoader* pHeight, float bumpScale, std::string cacheKey, const std::string& label);
 
     // --- Refactored Pipeline Stages ---
 
@@ -99,15 +164,21 @@ private:
     /// <param name="pModel">Pointer to the model receiving the hardware buffers.</param>
     /// <param name="vertices">Vector containing the populated vertex data.</param>
     /// <param name="indices">Vector containing the populated index data.</param>
-    void CreateHardwareBuffers(Model* pModel, const std::vector<Vertex>& vertices, const std::vector<Uint32>& indices);
+    /// <param name="animeData">The Anime renderer's second vertex stream, one entry per vertex (BuildAnimeVertexData).</param>
+    void CreateHardwareBuffers(Model* pModel, const std::vector<Vertex>& vertices, const std::vector<Uint32>& indices,
+        const std::vector<AnimeVertexData>& animeData);
 
     IRenderDevice* m_pDevice = nullptr;
     IDeviceContext* pContext = nullptr;
     bool m_isRayTracingEnabled = false;
 
-    std::unordered_map<std::string, std::unique_ptr<Model>> m_ModelCache;
     std::unordered_map<std::string, RefCntAutoPtr<ITextureView>> m_TextureCache;
     std::unordered_set<const ITextureView*> m_CutoutTextures;
+
+    // The textures asked for by job threads (and so by anyone), by cache key. A ticket that was never valid marks a
+    // texture the main thread made itself. Job threads add to it; guarded by the mutex.
+    std::mutex m_TextureRequestMutex;
+    std::unordered_map<std::string, AssetJobLoader::Ticket<DecodedTexture>> m_TextureRequests;
 
     // Default white tex
     RefCntAutoPtr<ITextureView> m_pDefaultTextureView;

@@ -2,11 +2,12 @@
 
 #include "ScriptBuildConfig.hpp"
 #include "ScriptModule.hpp"
+#include "ThreadManager.hpp"
 
 #include <fstream>
 #include <iostream>
 #include <sstream>
-#include <vector>
+#include <stop_token>
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -40,10 +41,6 @@ ScriptBuildDriver& ScriptBuildDriver::GetInstance() {
     return instance;
 }
 
-ScriptBuildDriver::~ScriptBuildDriver() {
-    if (m_worker.joinable()) m_worker.join();
-}
-
 void ScriptBuildDriver::SetProjectDirectory(const std::filesystem::path& projectDirectory) {
     if (projectDirectory.empty()) {
         m_sourcePath.clear();
@@ -59,10 +56,7 @@ void ScriptBuildDriver::SetProjectDirectory(const std::filesystem::path& project
     const auto source = scripts / "Scripts.gen.cpp";
     if (source == m_sourcePath) return;
 
-    if (m_worker.joinable()) {
-        if (m_running.load()) return;
-        m_worker.join();
-    }
+    if (m_building) return; // asked again every frame: the switch happens once the build is over
     m_sourcePath = source;
     m_outputPath = scripts / "Scripts.dll";
     m_logPath = scripts / "Scripts.build.log";
@@ -77,9 +71,7 @@ void ScriptBuildDriver::Poll() {
     if (m_lastPoll != std::chrono::steady_clock::time_point{} && now - m_lastPoll < 200ms) return;
     m_lastPoll = now;
 
-    if (m_running.load()) return;
-    if (m_worker.joinable()) FinishBuild();
-    if (m_sourcePath.empty()) return;
+    if (m_building || m_sourcePath.empty()) return;
 
     std::error_code ec;
     if (!std::filesystem::is_regular_file(m_sourcePath, ec)) return;
@@ -122,39 +114,46 @@ void ScriptBuildDriver::StartBuild(const std::filesystem::path& source, const st
         L" /PDBALTPATH:Scripts.pdb";
 
     std::wstring fullCommand = L"cmd.exe /d /s /c \"" + command + L" > " + Quote(log) + L" 2>&1\"";
-    std::vector<wchar_t> mutableCommand(fullCommand.begin(), fullCommand.end());
-    mutableCommand.push_back(L'\0');
 
-    m_running.store(true);
     std::cerr << "[Script] Building " << output.string() << std::endl;
-    m_worker = std::thread([this, sourceTime, command = std::move(mutableCommand)]() mutable {
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
-        PROCESS_INFORMATION process{};
-        const BOOL created = CreateProcessW(L"C:\\Windows\\System32\\cmd.exe", command.data(), nullptr, nullptr,
-                                             FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
-        if (!created) {
-            m_buildSucceeded = false;
-            m_builtWrite = sourceTime;
-            std::cerr << "[Script] Could not start MSVC build (" << GetLastError() << ")." << std::endl;
-        } else {
-            WaitForSingleObject(process.hProcess, INFINITE);
-            DWORD exitCode = 1;
-            GetExitCodeProcess(process.hProcess, &exitCode);
-            CloseHandle(process.hThread);
-            CloseHandle(process.hProcess);
-            m_buildSucceeded = exitCode == 0;
-            m_builtWrite = sourceTime;
-        }
-        m_running.store(false);
-    });
+    m_builtWrite = sourceTime; // built or not, it isn't tried again until the source changes
+    m_building = ThreadManager::GetInstance().StartThread("Script build",
+        [command = std::move(fullCommand), log](std::stop_token stopToken) {
+            BuildResult result = RunCompiler(command, log);
+            result.shuttingDown = stopToken.stop_requested();
+            return result;
+        },
+        [this](BuildResult result) { FinishBuild(result); });
 }
 
-void ScriptBuildDriver::FinishBuild() {
-    m_worker.join();
-    const std::string output = ReadText(m_logPath);
-    if (!output.empty()) std::cerr << output;
-    if (m_buildSucceeded) {
+ScriptBuildDriver::BuildResult ScriptBuildDriver::RunCompiler(std::wstring command, const std::filesystem::path& log) {
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    const BOOL created = CreateProcessW(L"C:\\Windows\\System32\\cmd.exe", command.data(), nullptr, nullptr,
+                                         FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+    BuildResult result;
+    if (!created) {
+        result.output = "[Script] Could not start MSVC build (" + std::to_string(GetLastError()) + ").\n";
+        return result;
+    }
+
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(process.hProcess, &exitCode);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    result.succeeded = exitCode == 0;
+    result.output = ReadText(log);
+    return result;
+}
+
+void ScriptBuildDriver::FinishBuild(const BuildResult& result) {
+    m_building = false;
+    if (result.shuttingDown) return;
+
+    std::cerr << result.output;
+    if (result.succeeded) {
         // Polling the module after a successful build hands replacement to its normal unload/reload path.
         std::cerr << "[Script] Build succeeded; DLL will reload automatically." << std::endl;
         ScriptModule::GetInstance().Poll();

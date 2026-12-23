@@ -39,7 +39,7 @@ struct Debug {
         text << value;
         log(text.str());
     }
-    static void print(bool value) { log(value ? "true" : "false"); }
+    static void print(bool value) { log(std::string(value ? "true" : "false")); }
     static void log(int value) { print(value); }
     static void log(float value) { print(value); }
     static void log(bool value) { print(value); }

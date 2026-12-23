@@ -836,6 +836,13 @@ void HierarchyManager::EnsureEditorCameraExists()
 
 void HierarchyManager::LoadScene(std::filesystem::path filepath)
 {
+    gbe::SerializedData data = {};
+    gbe::Parser::PopulateClass(data, NormalizePath(filepath));
+    LoadScene(std::move(filepath), std::move(data));
+}
+
+void HierarchyManager::LoadScene(std::filesystem::path filepath, gbe::SerializedData&& data)
+{
     //Call on unload BEFORE scene load commit
     gbe::EventSystem::DispatchTo(
         EVENT_ONSCENEUNLOAD,
@@ -843,7 +850,7 @@ void HierarchyManager::LoadScene(std::filesystem::path filepath)
     );
 
     m_sceneFile = NormalizePath(filepath);
-    this->DeserializeFromFile(m_sceneFile);
+    this->Deserialize(data);
     gbe::UndoRedoManager::GetInstance().Clear();
 
     //Call on load AFTER scene load commit

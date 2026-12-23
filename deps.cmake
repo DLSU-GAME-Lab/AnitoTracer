@@ -37,16 +37,45 @@ FetchContent_MakeAvailable(DiligentCore)
 
 FetchContent_GetProperties(DiligentTools)
 #All this just to get the docking functionality of imgui GDI
+# Locked to one commit: newer versions remove old names, which can break our build without any change on our side.
+# To update ImGui, put a newer commit from https://github.com/ocornut/imgui/commits/docking here, then build and check the editor.
+set(ANITO_IMGUI_COMMIT "b8287e786bd5003f5c9f6e41949a2bf9f66ed819") # 1.93.2 WIP, docking branch, 2026-12-23
 if(NOT diligenttools_POPULATED)
     FetchContent_Populate(DiligentTools)
-    
-    file(REMOVE_RECURSE "${diligenttools_SOURCE_DIR}/ThirdParty/imgui")
-    
-    execute_process(
-        COMMAND git clone --branch docking --depth 1 https://github.com/ocornut/imgui.git ThirdParty/imgui
-        WORKING_DIRECTORY ${diligenttools_SOURCE_DIR}
-        COMMAND_ERROR_IS_FATAL ANY
-    )
+
+    set(ANITO_IMGUI_DIR "${diligenttools_SOURCE_DIR}/ThirdParty/imgui")
+    set(ANITO_IMGUI_CURRENT "")
+    if(EXISTS "${ANITO_IMGUI_DIR}")
+        execute_process(
+            COMMAND git rev-parse HEAD
+            WORKING_DIRECTORY "${ANITO_IMGUI_DIR}"
+            OUTPUT_VARIABLE ANITO_IMGUI_CURRENT
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+    endif()
+
+    # Only download when the folder holds another version, such as the one that comes with DiligentTools.
+    if(NOT ANITO_IMGUI_CURRENT STREQUAL ANITO_IMGUI_COMMIT)
+        message(STATUS "Downloading ImGui ${ANITO_IMGUI_COMMIT}")
+        file(REMOVE_RECURSE "${ANITO_IMGUI_DIR}")
+        file(MAKE_DIRECTORY "${ANITO_IMGUI_DIR}")
+        execute_process(
+            COMMAND git init --quiet
+            WORKING_DIRECTORY "${ANITO_IMGUI_DIR}"
+            COMMAND_ERROR_IS_FATAL ANY
+        )
+        execute_process(
+            COMMAND git fetch --quiet --depth 1 https://github.com/ocornut/imgui.git ${ANITO_IMGUI_COMMIT}
+            WORKING_DIRECTORY "${ANITO_IMGUI_DIR}"
+            COMMAND_ERROR_IS_FATAL ANY
+        )
+        execute_process(
+            COMMAND git -c advice.detachedHead=false checkout --quiet ${ANITO_IMGUI_COMMIT}
+            WORKING_DIRECTORY "${ANITO_IMGUI_DIR}"
+            COMMAND_ERROR_IS_FATAL ANY
+        )
+    endif()
 
     add_subdirectory(${diligenttools_SOURCE_DIR} ${diligenttools_BINARY_DIR})
 endif()
