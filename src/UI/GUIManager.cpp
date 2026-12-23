@@ -8,13 +8,11 @@
 #include "Platforms/interface/NativeWindow.h"
 #include "../Objects/HierarchyManager.hpp"
 
-#if PLATFORM_WIN32
-#include <windows.h>
-#include "Imgui/interface/ImGuiImplWin32.hpp"
-#endif
-
+#include "UIRenderer.hpp"
+#include "ThreadManager.hpp"
+#include "Args/FrameEventArgs.hpp"
+#include "Types/OnGUI_Release.hpp"
 #include "Imgui/interface/ImGuiDiligentRenderer.hpp"
-#include "Imgui/interface/ImGuiImplDiligent.hpp"
 #include "../Objects/Components/Camera/EditorCamera.hpp"
 #include "../Objects/Components/Camera/GameCamera.hpp"
 #include <imgui.h>
@@ -22,8 +20,18 @@
 #include <glm/glm.hpp>
 #include <utility>
 #include <algorithm>
+#include <chrono>
 
 #include "Theme.hpp"
+
+namespace {
+    // Adds the time until the end of the block to total
+    struct Stopwatch {
+        double& total;
+        const std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
+        ~Stopwatch() { total += std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count(); }
+    };
+}
 
 GUIManager& Diligent::GUIManager::GetInstance()
 {
@@ -44,11 +52,11 @@ void Diligent::GUIManager::Initialize(IRenderDevice* pDevice, const SwapChainDes
     imguiCI.DepthBufferFmt = SCDesc.DepthBufferFormat;
 
 #if PLATFORM_WIN32
-    HWND hWnd = reinterpret_cast<HWND>(nativeWindow.hWnd);
-    m_pImGuiRenderer = Diligent::ImGuiImplWin32::Create(imguiCI, hWnd);
+    void* window = nativeWindow.hWnd;
 #else
-    m_pImGuiRenderer = std::make_unique<ImGuiImplDiligent>(imguiCI);
+    void* window = nullptr;
 #endif
+    m_pImGuiRenderer = std::make_unique<UIRenderer>(imguiCI, window);
 
     // ImGuiImplDiligent constructor creates the context and initializes it
     ImGuiIO& io = ImGui::GetIO();
@@ -97,6 +105,22 @@ void Diligent::GUIManager::NewFrame(Uint32 width, Uint32 height, SURFACE_TRANSFO
 void Diligent::GUIManager::DrawUI(bool& appRunning)
 {
     if (!m_pImGuiRenderer) return;
+    ThreadManager::GetInstance().RunOn(EngineThread::UI, "draw panels", [&] { DrawPanels(appRunning); });
+}
+
+void Diligent::GUIManager::DrawGameUI(float deltaTime)
+{
+    if (!m_pImGuiRenderer) return;
+    m_HasGameUI = true;
+    ThreadManager::GetInstance().RunOn(EngineThread::GameUI, "draw game UI", [&] {
+        Stopwatch stopwatch{ m_GameUISeconds };
+        HierarchyManager::GetInstance().DispatchEvent<OnGUI_Release>(deltaTime);
+    });
+}
+
+void Diligent::GUIManager::DrawPanels(bool& appRunning)
+{
+    Stopwatch stopwatch{ m_PanelSeconds };
 
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     char hostName[32];
@@ -143,21 +167,39 @@ void Diligent::GUIManager::RequestGameViewportFocus()
         m_pGamePanel->Open();
 }
 
-// Render ImGui draw data to the Diligent context
-void Diligent::GUIManager::Render(IDeviceContext* pContext)
+std::function<void(IDeviceContext*)> Diligent::GUIManager::FinishFrame()
 {
     // Abort if no frame was started to prevent ImGui assertion crashes
-    if (!m_pImGuiRenderer || !m_FrameStarted) return;
-
-    m_pImGuiRenderer->Render(pContext);
-
+    if (!m_pImGuiRenderer || !m_FrameStarted) return {};
     m_FrameStarted = false; // Reset for the next frame
+
+    ThreadManager& threads = ThreadManager::GetInstance();
+    const bool hasEditor = !AppState::isReleaseBuild;
+    threads.RunOn(hasEditor ? EngineThread::UI : EngineThread::GameUI, "finish UI", [&] {
+        Stopwatch stopwatch{ hasEditor ? m_PanelSeconds : m_GameUISeconds };
+        m_pImGuiRenderer->Finish();
+    });
+
+    ++m_FrameNumber;
+    const double panelSeconds = std::exchange(m_PanelSeconds, 0.0);
+    const double gameUISeconds = std::exchange(m_GameUISeconds, 0.0);
+    if (hasEditor) threads.QueueEvent(EVENT_UI_DRAWN, std::make_unique<FrameEventArgs>(m_FrameNumber, panelSeconds));
+    if (std::exchange(m_HasGameUI, false)) threads.QueueEvent(EVENT_GAME_UI_DRAWN, std::make_unique<FrameEventArgs>(m_FrameNumber, gameUISeconds));
+
+    return [pRenderer = m_pImGuiRenderer.get(), pFrame = m_pImGuiRenderer->GetFinished()](IDeviceContext* pContext) {
+        pRenderer->Draw(pContext, *pFrame);
+    };
+}
+
+bool Diligent::GUIManager::MustWaitUntilDrawn() const
+{
+    return m_pImGuiRenderer && m_pImGuiRenderer->GetFinished() && m_pImGuiRenderer->GetFinished()->updatesTextures;
 }
 
 // Cleanup resources
 void Diligent::GUIManager::Shutdown()
 {
-    // ImGuiImplDiligent and ImGuiImplWin32 destructors handle:
+    // UIRenderer's and ImGuiImplDiligent's destructors handle:
     // - Win32 backend shutdown (ImGui_ImplWin32_Shutdown)
     // - Renderer device objects cleanup
     // - ImGui context destruction

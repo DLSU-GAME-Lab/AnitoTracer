@@ -14,6 +14,7 @@
 #include "Args/DefaultEventArgs.hpp"
 #include "Args/HierarchyObjectArgs.hpp"
 #include "Args/ThreadEventArgs.hpp"
+#include "Args/FrameEventArgs.hpp"
 #include "Args/AssetLoadEventArgs.hpp"
 #include "Args/FileLoadEventArgs.hpp"
 

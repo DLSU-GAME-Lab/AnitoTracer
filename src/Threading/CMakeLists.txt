@@ -6,6 +6,8 @@ set(${CUR_TARGET_NAME}_src
 	AssetJobLoader.cpp
 	AssetJobLoader.hpp
 	AsyncAssetLoader.hpp
+	EngineThreads.cpp
+	EngineThreads.hpp
 	QueueThread.hpp
 	readme.md
 	ThreadManager.cpp
@@ -29,3 +31,8 @@ target_link_libraries(${CUR_TARGET_NAME}
 	gbe::event
 	gbe::asset
 )
+
+#PRIVATE: EngineThreads answers window messages while the main thread waits
+if(WIN32)
+	target_link_libraries(${CUR_TARGET_NAME} PRIVATE user32)
+endif()

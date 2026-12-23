@@ -1,6 +1,22 @@
 # Threading and background loading
 
-How to run work off the main thread, how to load a new type of asset, and how both use the event system.
+Which threads the engine runs on, how to run work on them and beside them, how to load a new type of asset, and how all of it
+uses the event system.
+
+## The threads
+
+`ThreadManager` is a singleton that owns every thread:
+
+| Thread | How many | What it does |
+| --- | --- | --- |
+| **Main** | 1 | runs the program: window messages, the scene, scripts, physics, finishing loads |
+| **Render** | 1 | draws every view (game, editor, later targets) and the UI, and shows the frame |
+| **UI** | 1 | builds the editor's ImGui panels |
+| **Game UI** | 1 | builds the ImGui the game draws itself (scripts' `on GUI`), while it plays |
+| Job threads | up to 8 | short work from everywhere: loading assets, reading files |
+| Threads of their own | as needed | whatever blocks or lives on: the script compiler, a watcher |
+
+The first four are the *engine threads*. They have [a section of their own](#the-engine-threads).
 
 ## Which one do I need?
 
@@ -13,14 +29,19 @@ How to run work off the main thread, how to load a new type of asset, and how bo
 | add a type of asset (fonts, clips, LUTs) | `AsyncAssetLoader` | job threads, then the main thread |
 | load data that is part of another asset, or no asset at all | `AssetJobLoader::Load` | job threads, then the main thread |
 | do something on the main thread, from any thread | `PostToMainThread`, or an event | the main thread, next frame |
+| have an engine thread do something, and wait for it | `RunOn` | Main, Render, UI or Game UI |
+| have an engine thread do something, and go on | `PostTo` | Main, Render, UI or Game UI |
+| handle an event on another engine thread than Main | `SubscribeOn` | that thread |
+| draw another view, window or target | a `RenderView` in the frame | Render |
 
 Don't create a `std::thread` yourself. A thread the manager doesn't know has no name in the debugger, reports no errors,
 and isn't stopped before the engine is torn down.
 
 ## The rules
 
-1. **Engine objects, the render device and the immediate context are main thread only.** Work on another thread takes
-   plain data in and gives plain data back.
+1. **Only the thread with the engine access touches engine objects.** That is Main, or the thread Main is waiting for
+   ([below](#engine-access)). Jobs, other threads and posted work never have it: they take plain data in and give plain
+   data back.
 2. **A job never waits** for another job, for a load, or for the main thread. If every job thread waits, nothing is left to
    run what they wait for. `Wait` and `WaitIdle` refuse and print a message when they are called from a job.
 3. **Blocking work doesn't belong on the job threads.** Eight jobs that wait for a socket stop all loading. Use `StartThread`.
@@ -28,6 +49,99 @@ and isn't stopped before the engine is torn down.
    the engine are fine; for a hierarchy object capture its `Ref` and check it.
 5. **Report failure by throwing.** The exception never crosses threads by itself: it becomes an event (below), and the engine
    prints it.
+6. **Call `WaitFor(EngineThread::Render)` before you delete or change something a frame may be drawing,** and before you use
+   the device context. The asset loaders, `RenderTarget` and `ModelManager` already do.
+
+## The engine threads
+
+### One frame
+
+```
+Main    | messages, events, loads | wait | scripts | wait | physics, copy the scene | wait | next frame ...
+UI      |                         panels |                                    finish UI |
+Game UI |                                          on GUI |
+Render  | draws the frame before this one ................................. present |   | draws this frame ...
+```
+
+- **Main, UI and Game UI take turns.** Panels and scripts read and change the scene directly, so Main waits while they draw.
+- **Game UI works only while the game plays:** after Play in the editor, and always in a game without the editor
+  (`--release`). There it also finishes the UI, and UI has nothing to do.
+- `GUIManager` picks the thread: `DrawUI`, `DrawGameUI` and `FinishFrame` are called from Main.
+- **Render works beside both.** It draws from a `RenderFrame`, which holds copies, while Main is on the next frame. This is
+  where the time is won.
+- **Main is at most one frame ahead.** `RendererManager::SubmitFrame` first waits for the frame before.
+- **Settings that rebuild the renderer** (another renderer, MSAA, the sky, the window size) are applied on Render while Main
+  waits. Another renderer only needs `EVENT_RENDER_CHANGE`: `SubmitFrame` swaps to it before it draws the next frame, builds
+  its passes once for the scene in that frame, and writes how long it took to the console.
+
+### Engine access
+
+Exactly one thread at a time may touch engine objects. Main has this access, and `RunOn` passes it on for as long as Main waits:
+
+```cpp
+auto& threads = ThreadManager::GetInstance();
+
+// Runs there, waits, returns the result. The work may use the scene, because Main is waiting.
+int rows = threads.RunOn(EngineThread::UI, "count rows", [&] { return panel.CountRows(); });
+
+// Returns at once. The work has no access, so it gets copies.
+threads.PostTo(EngineThread::Render, "save screenshot", [pixels = std::move(pixels)] { Save(pixels); });
+
+// Until Render has nothing left to do
+threads.WaitFor(EngineThread::Render);
+```
+
+- `RunOn` can be nested, also back to a thread that is waiting. A panel on UI opens a file dialog that way: dialogs must run on
+  Main, which owns the window. `gbe::FileDialogue` does it for you.
+- An exception in `RunOn` arrives at the caller. One in `PostTo` becomes `EVENT_JOB_FAILED`, with the thread's name.
+- Ask `HasEngineAccess()` before touching the engine, not `IsMainThread()`: panels run on UI and scripts' `on GUI` on
+  Game UI, both with the access.
+- `RunOn` without the access throws `std::logic_error`. That is what makes a deadlock between engine threads impossible.
+- Never hold a mutex while calling `RunOn` or `WaitFor`.
+
+### Adding a view, a window or a render target
+
+`AnitoTracer_App::Render` puts the frame together. Another picture of the scene is another view:
+
+```cpp
+RenderData mirror;                               // its camera, and what it can see
+mirror.ViewMatrix = ...;
+mirror.Models = renderData.Models;
+frame.Views.push_back({ RenderViewKind::Game, m_pMirrorTarget, std::move(mirror) }); // nullptr = the back buffer
+```
+
+- Views are drawn in order, all by the one Render thread: they share the device context.
+- Views of one kind share its TAA history and post processing textures. One that is drawn beside the game or the editor view
+  needs its own `RenderViewKind`, with its passes in `RendererManager::PassesFor`.
+- Put copies in the frame. Render never reads the scene, `ProjectLoader` or `UserSettings`.
+
+### Adding an engine thread
+
+For a part of the engine that runs all the time, such as audio or physics:
+
+1. Add it to `EngineThread` before `Count`, and to `ToString`, in `EngineThreads.hpp/.cpp`. It is now started, stopped and
+   named, and `RunOn`, `PostTo`, `WaitFor` and `SubscribeOn` work with it.
+2. Begin with `RunOn` where Main does that work today. Nothing else changes, because Main waits.
+3. To gain time, make it work beside Main: copy what it needs, hand that over with `PostTo`, and call `WaitFor` before the next
+   one. `RendererManager::SubmitFrame` is the example.
+
+A thread that isn't part of every frame doesn't belong here. See [Adding a kind of thread](#adding-a-kind-of-thread).
+
+### Is it a threading bug?
+
+Start the engine with `--single-thread`. Main then does the work of the other three itself, in the same order. A bug that is
+still there has nothing to do with these threads.
+
+### What could come next
+
+- **Panels beside Main:** the panels would have to send their changes as commands, instead of changing the scene themselves.
+  Then `DrawUI` can go from `RunOn` to `PostTo`.
+- **Game UI beside UI:** both draw into the one ImGui frame now, the game over the panels. With an ImGui context of its own the
+  game's UI could be drawn into the game view itself. ImGui's current context is one global variable, so to use two at the
+  same time it has to be made `thread_local` (`GImGui` in `imconfig.h`).
+- **Views recorded side by side:** each view on a job thread with a deferred context, and Render submits them.
+- **More frames ahead:** `SubmitFrame` would count frames instead of waiting for the last one, and `UIRenderer` needs as many
+  copies. It smooths out slow frames, but adds delay to the input.
 
 ## Running work
 
@@ -207,9 +321,10 @@ time, `AudioManager` becomes an `AsyncAssetLoader<AudioClip, DecodedAudio>` in t
 
 ## Events
 
-**Dispatching:** call `gbe::EventSystem::DispatchTo` from any thread. On the main thread the subscribers run at once, as
-always. On any other thread the event is queued and they run on the main thread in the next frame. A subscriber therefore
-never needs a lock, and an existing event can be sent from a job without changing who listens to it.
+**Dispatching:** call `gbe::EventSystem::DispatchTo` from any thread. With the engine access (Main, a panel, a script) the
+subscribers run at once, as always. Without it (a job, a frame on Render) the event is queued and they run on the main thread
+in the next frame. A subscriber therefore never needs a lock, and an existing event can be sent from a job without changing
+who listens to it.
 
 **Subscribing:**
 
@@ -220,9 +335,22 @@ m_OnLoaded = gbe::ScopedSubscription::Create<AssetLoadEventArgs>(EVENT_ASSET_LOA
 
 The type in `<...>` must be the event's own argument type. With another one the subscriber is never called.
 
+**Subscribing on another engine thread:** the handler gets a copy of the arguments, and has no engine access.
+
+```cpp
+m_OnResized = threads.SubscribeOn<WindowResizeArgs>(EngineThread::Render, "EVENT_ONWINDOWRESIZE",
+    [this](const WindowResizeArgs* args) { m_Overlay.Resize(args->width, args->height); });
+```
+
+Ending the subscription doesn't take back what is already posted: call `WaitFor` before deleting what the handler uses.
+
 | Event | Arguments | When |
 | --- | --- | --- |
-| `EVENT_THREAD_STARTED` / `_STOPPED` | `ThreadEventArgs` | a thread of any kind started or ended |
+| `EVENT_FRAME_RENDERED` | `FrameEventArgs` | Render has drawn a frame; `seconds` and `views` say how long and how many |
+| `EVENT_UI_DRAWN` | `FrameEventArgs` | UI has built the editor's UI of a frame |
+| `EVENT_GAME_UI_DRAWN` | `FrameEventArgs` | Game UI has built the game's UI of a frame, while it plays; same `frame` as above |
+| `EVENT_RENDER_START` / `_END` | `EventArgs` | Main begins to put a frame together / has handed it to Render |
+| `EVENT_THREAD_STARTED` / `_STOPPED` | `ThreadEventArgs` | a thread of any kind, engine threads too, started or ended |
 | `EVENT_THREAD_FAILED` | `ThreadEventArgs` | an exception ended it, or it couldn't start |
 | `EVENT_JOB_COMPLETED` | `JobEventArgs` | a job finished; `seconds` is how long it ran |
 | `EVENT_JOB_FAILED` | `JobEventArgs` | a job, posted work or a `QueueThread` item threw |
@@ -239,15 +367,16 @@ The type in `<...>` must be the event's own argument type. With another one the 
 `gbe::EventArgs`) in `ObjectSystems/Event/Args/`, and include that file in `EventIncludes.hpp`. Give the struct copies of the
 data, not pointers: it may be delivered a frame later.
 
-Threading and asset events are delivered by `PumpMainThread`, once per frame. Start-up blocks the main thread, so what
+Frame, threading and asset events are delivered by `PumpMainThread`, once per frame. Start-up blocks the main thread, so what
 happens during it is delivered together in the first frame.
 
 ## Start, frame and exit
 
 `AnitoTracer_App` does this; the order matters if you change it.
 
-1. **Start:** `ThreadManager::Initialize` comes before anything that loads. The calling thread becomes the main thread.
+1. **Start:** `ThreadManager::Initialize` comes before anything that loads. The calling thread becomes the main thread, and
+   Render, UI, Game UI and the job threads are started.
 2. **Every frame:** `PumpMainThread` runs posted work, commits and events in the order they arrived. If one throws, it is
    reported and the rest still run.
 3. **Exit:** `ProjectSceneLoadManager`, then `AssetJobLoader`, then `ThreadManager` are shut down, before the scene and the
-   device go. Loads that aren't committed are dropped, queued jobs finish, and every thread is stopped.
+   device go. Loads that aren't committed are dropped, queued jobs finish, and every thread is stopped, the engine threads last.

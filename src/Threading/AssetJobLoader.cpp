@@ -156,6 +156,9 @@ void AssetJobLoader::RunPrepare(const StatePtr& state)
 
 void AssetJobLoader::RunCommit(const StatePtr& state)
 {
+    // A commit may use the device context, or change what the frame that is being drawn uses
+    ThreadManager::GetInstance().WaitFor(EngineThread::Render);
+
     std::string error = Attempt(state->commit);
     state->commit = nullptr;
 
@@ -205,7 +208,7 @@ void AssetJobLoader::PostPump()
 
 std::size_t AssetJobLoader::Pump(std::chrono::microseconds budget)
 {
-    if (!ThreadManager::GetInstance().IsMainThread()) {
+    if (!ThreadManager::GetInstance().HasEngineAccess()) {
         std::cerr << "[AssetJobLoader] Pump ignored: not on the main thread" << std::endl;
         return 0;
     }
@@ -228,7 +231,7 @@ bool AssetJobLoader::CanWaitHere(const std::string& what) const
 {
     const char* reason = nullptr;
     if (ThreadManager::IsInsideJob()) reason = "a job";
-    else if (ThreadManager::GetInstance().IsMainThread() && m_Pumping) reason = "a commit callback";
+    else if (ThreadManager::GetInstance().HasEngineAccess() && m_Pumping) reason = "a commit callback";
     if (!reason) return true;
 
     std::cerr << "[AssetJobLoader] Wait refused: " << reason << " cannot wait for " << what << std::endl;
@@ -238,7 +241,7 @@ bool AssetJobLoader::CanWaitHere(const std::string& what) const
 template <typename Condition>
 void AssetJobLoader::CommitUntil(std::unique_lock<std::mutex>& lock, Condition isDone)
 {
-    const bool canCommit = ThreadManager::GetInstance().IsMainThread();
+    const bool canCommit = ThreadManager::GetInstance().HasEngineAccess();
     while (!isDone()) {
         if (canCommit && !m_Ready.empty()) CommitFront(lock);
         else m_Changed.wait(lock);

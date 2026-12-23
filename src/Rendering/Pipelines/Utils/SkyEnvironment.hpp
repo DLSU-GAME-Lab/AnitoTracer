@@ -35,6 +35,9 @@ namespace Diligent {
         // Returns true when the cubes were replaced, meaning their views have to be bound again.
         bool Update(IDeviceContext* pContext, const ProjectSkySettings& settings, const std::filesystem::path& projectDir, bool buildLighting);
 
+        // True when Update would find nothing to do
+        bool IsUpToDate(const ProjectSkySettings& settings, const std::filesystem::path& projectDir, bool buildLighting) const;
+
         // nullptr until the first Update
         ITextureView* GetSkySRV() const { return GetSRV(m_pSky); }
         // nullptr when the lighting cubes were not built

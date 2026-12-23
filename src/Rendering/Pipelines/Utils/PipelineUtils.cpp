@@ -1,11 +1,19 @@
 #include "PipelineUtils.hpp"
-#include "../../../UserSettings.hpp"
 
 namespace Diligent::PipelineUtils {
 
+    namespace {
+        Uint8 s_MSAASampleCount = 1;
+    }
+
     Uint8 GetMSAASampleCount()
     {
-        return UserSettings::GetInstance().GetEnableMSAA() ? 4 : 1;
+        return s_MSAASampleCount;
+    }
+
+    void SetMSAAEnabled(bool enabled)
+    {
+        s_MSAASampleCount = enabled ? 4 : 1;
     }
 
     RefCntAutoPtr<IBuffer> CreateDynamicCB(IRenderDevice* pDevice, const char* name, Uint64 size)

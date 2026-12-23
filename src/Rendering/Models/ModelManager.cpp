@@ -1006,6 +1006,7 @@ void ModelManager::BuildBLAS(Model* pModel) {
     BuildAttribs.GeometryTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
     BuildAttribs.ScratchBufferTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
 
+    ThreadManager::GetInstance().WaitFor(EngineThread::Render); // the context may be drawing a frame
     pContext->BuildBLAS(BuildAttribs);
 }
 

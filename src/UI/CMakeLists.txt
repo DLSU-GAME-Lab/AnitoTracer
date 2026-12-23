@@ -3,6 +3,9 @@ set(CUR_TARGET_SUBLIBNAME ui)
 set(CUR_TARGET_NAME anito_${CUR_TARGET_SUBLIBNAME})
 
 set(${CUR_TARGET_NAME}_src
+	UIRenderer.cpp
+	UIRenderer.hpp
+
 	Panels/BasePanel.cpp
 	Panels/BasePanel.hpp
 

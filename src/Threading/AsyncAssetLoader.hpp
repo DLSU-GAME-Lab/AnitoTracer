@@ -68,7 +68,8 @@ protected:
     // Makes the asset. Runs on the main thread, inside Load. It may load and wait for other assets.
     virtual std::unique_ptr<TAsset> Commit(const std::string& path, TPrepared&& prepared) = 0;
 
-    // Deletes every asset and forgets what was prefetched
+    // Deletes every asset and forgets what was prefetched. While the engine runs, WaitFor(EngineThread::Render) first: the
+    // frame that is being drawn may use them
     void ClearLoaded()
     {
         m_Prefetched.clear();
@@ -83,8 +84,8 @@ private:
     }
 
     const std::string m_TypeName;
-    std::unordered_map<std::string, std::unique_ptr<TAsset>> m_Loaded;                     // main thread only, by path
-    std::unordered_map<std::string, AssetJobLoader::Ticket<TPrepared>> m_Prefetched;       // main thread only, by path
+    std::unordered_map<std::string, std::unique_ptr<TAsset>> m_Loaded;                     // with the engine access only, by path
+    std::unordered_map<std::string, AssetJobLoader::Ticket<TPrepared>> m_Prefetched;       // with the engine access only, by path
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -92,7 +93,7 @@ private:
 template <typename TAsset, typename TPrepared>
 void AsyncAssetLoader<TAsset, TPrepared>::Prefetch(const std::string& path)
 {
-    if (!ThreadManager::GetInstance().IsMainThread()) {
+    if (!ThreadManager::GetInstance().HasEngineAccess()) {
         std::cerr << "[Assets] Prefetch of '" << path << "' ignored: not on the main thread" << std::endl;
         return;
     }
@@ -105,10 +106,13 @@ void AsyncAssetLoader<TAsset, TPrepared>::Prefetch(const std::string& path)
 template <typename TAsset, typename TPrepared>
 TAsset* AsyncAssetLoader<TAsset, TPrepared>::Load(const std::string& path)
 {
-    if (!ThreadManager::GetInstance().IsMainThread()) {
+    if (!ThreadManager::GetInstance().HasEngineAccess()) {
         return Fail(path, "Load is for the main thread; a job can't make engine objects");
     }
     if (TAsset* loaded = FindLoaded(path)) return loaded;
+
+    // Commit may use the device context, or change what the frame that is being drawn uses
+    ThreadManager::GetInstance().WaitFor(EngineThread::Render);
 
     try {
         std::unique_ptr<TAsset> asset;

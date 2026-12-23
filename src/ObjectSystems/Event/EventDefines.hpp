@@ -5,8 +5,8 @@
 #define EVENT_ON_APP_PLAY "ONAPPPLAY"
 #define EVENT_ON_APP_STOPPLAY "ONAPPSTOPPLAY"
 
-#define EVENT_RENDER_START "ONRENDERSTART"
-#define EVENT_RENDER_END "ONRENDEREND"
+#define EVENT_RENDER_START "ONRENDERSTART" // the main thread begins to put a frame together for the Render thread
+#define EVENT_RENDER_END "ONRENDEREND"     // it has handed it over. EVENT_FRAME_RENDERED says when it is drawn
 #define EVENT_RENDER_CHANGE "ONRENDERCHANGE"
 
 #define EVENT_ONSCENELOAD "ONSCENELOAD"
@@ -14,8 +14,8 @@
 #define EVENT_ONOBJECTCREATED "ONOBJECTCREATED"
 #define EVENT_ONOBJECTDESTROYED "ONOBJECTDESTROYED"
 
-// Any of these events, and your own, may be dispatched from any thread: off the main thread EventSystem::DispatchTo queues
-// the event, and its subscribers run on the main thread. See src/Threading/readme.md
+// Any of these events, and your own, may be dispatched from any thread: without the engine access (ThreadManager)
+// EventSystem::DispatchTo queues the event, and its subscribers run on the main thread. See src/Threading/readme.md
 
 // Threading. Raised by ThreadManager and always delivered on the main thread (ThreadManager::PumpMainThread).
 // Argument types are in Args/ThreadEventArgs.hpp
@@ -23,8 +23,13 @@
 #define EVENT_THREAD_STOPPED "ONTHREADSTOPPED"   // ThreadEventArgs: its body has returned or thrown
 #define EVENT_THREAD_FAILED "ONTHREADFAILED"     // ThreadEventArgs: an exception ended the thread, or it couldn't be created
 #define EVENT_JOB_COMPLETED "ONJOBCOMPLETED"     // JobEventArgs
-#define EVENT_JOB_FAILED "ONJOBFAILED"           // JobEventArgs: the job, work posted to the main thread or a QueueThread's item threw
+#define EVENT_JOB_FAILED "ONJOBFAILED"           // JobEventArgs: the job, work posted to an engine thread or a QueueThread's item threw
 #define EVENT_JOBS_IDLE "ONJOBSIDLE"             // JobsIdleArgs: the last queued job has finished
+
+// The engine threads' parts of a frame, delivered on the main thread in the next one. Argument type is in Args/FrameEventArgs.hpp
+#define EVENT_FRAME_RENDERED "ONFRAMERENDERED"   // FrameEventArgs: the Render thread has drawn a frame and shown it
+#define EVENT_UI_DRAWN "ONUIDRAWN"               // FrameEventArgs: the UI thread has built the editor's UI of a frame
+#define EVENT_GAME_UI_DRAWN "ONGAMEUIDRAWN"      // FrameEventArgs: the Game UI thread has built the game's UI of a frame, while it plays
 
 // Asset loading. Raised by AssetJobLoader and AsyncAssetLoader, and delivered on the main thread like the threading events.
 // Argument types are in Args/AssetLoadEventArgs.hpp

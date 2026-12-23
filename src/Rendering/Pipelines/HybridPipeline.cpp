@@ -25,6 +25,13 @@ void Diligent::HybridPipeline::RebuildRayPipelines()
     BindRayTracingResources();
 }
 
+void Diligent::HybridPipeline::ExpectScene(const RenderData& renderData, const ProjectSettings& settings)
+{
+    m_TransparencySettings = settings.transparency; // DrawsGlass asks for them
+    m_AlphaRays = SupportsSceneRayShading() && SceneTLAS::HoldsAlphaGeometry(renderData, DrawsGlass());
+    m_FramesWithoutAlphaGeometry = 0;
+}
+
 void Diligent::HybridPipeline::UpdateAlphaRays()
 {
     // Rays only read the tables that tell cutouts from solid walls where hits can be shaded at all

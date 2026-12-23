@@ -3,7 +3,26 @@
 #include "SceneConstants.hpp"
 #include "../Asset/ProjectLoader.hpp"
 #include "../AppState.hpp"
+#include "ThreadManager.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <iostream>
+#include <memory>
+
+namespace {
+    double SecondsSince(std::chrono::steady_clock::time_point begin)
+    {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+    }
+
+    const char* RendererName(Diligent::PipelineType type)
+    {
+        const Diligent::ScenePipelineInfo* pInfo = Diligent::ScenePipelineRegistry::Find(type);
+        return pInfo ? pInfo->DisplayName : "Unknown pipeline";
+    }
+}
 
 void RendererManager::Initialize(Diligent::IRenderDevice* pDevice, Diligent::IDeviceContext* pContext, Diligent::ISwapChain* pSwapChain, bool supportsRayTracing)
 {
@@ -11,7 +30,9 @@ void RendererManager::Initialize(Diligent::IRenderDevice* pDevice, Diligent::IDe
     m_pImmediateContext = pContext;
     m_pSwapChain = pSwapChain;
     m_SupportsRayTracing = supportsRayTracing;
+    m_BackBufferDesc = pSwapChain->GetDesc();
     m_MSAAEnabled = Diligent::UserSettings::GetInstance().GetEnableMSAA();
+    Diligent::PipelineUtils::SetMSAAEnabled(m_MSAAEnabled);
 
     // Initialize pipeline based on the saved user setting
     SelectScenePipeline(Diligent::UserSettings::GetInstance().GetRendererType());
@@ -33,10 +54,8 @@ bool RendererManager::IsReflectionShadingSupported() const
 }
 
 void RendererManager::HandleRendererChangeEvent(const RendererChangeArgs* args)
-
 {
-    SelectScenePipeline(args->targetPipeline);
-    InitializePipelines();
+    m_RequestedRenderer = args->targetPipeline;
 }
 
 void RendererManager::SelectScenePipeline(Diligent::PipelineType requested)
@@ -60,7 +79,7 @@ void RendererManager::SelectScenePipeline(Diligent::PipelineType requested)
     std::cout << "[RendererManager] Using " << selected.DisplayName << "." << std::endl;
 }
 
-void RendererManager::InitializePipelines()
+void RendererManager::InitializePipelines(const RenderFrame& frame)
 {
     const auto& SCDesc = m_pSwapChain->GetDesc();
 
@@ -69,6 +88,8 @@ void RendererManager::InitializePipelines()
     const Diligent::TEXTURE_FORMAT sceneFormat = Diligent::PipelineUtils::SceneColorFormat();
     const Diligent::TEXTURE_FORMAT displayFormat = SCDesc.ColorBufferFormat;
 
+    // Every view shows the same scene. Without one (both viewports hidden) the pipeline finds out once it draws.
+    if (!frame.Views.empty()) m_pScenePipeline->ExpectScene(frame.Views.front().Data, frame.Settings);
     m_pScenePipeline->InitializePipeline(m_pDevice, m_pSwapChain);
     if (m_pEditorPipeline) m_pEditorPipeline->InitializePipeline(m_pDevice, m_pSwapChain);
     m_DebugLinePipeline.InitializePipeline(m_pDevice, m_pSwapChain);
@@ -83,6 +104,7 @@ void RendererManager::InitializePipelines()
     m_Sky.Initialize(m_pDevice);
     SyncSky();
     BindSky();
+    m_PipelinesBuilt = true;
 }
 
 void RendererManager::SyncSky()
@@ -101,89 +123,147 @@ void RendererManager::BindSky()
     if (m_pEditorPipeline) m_pEditorPipeline->SetSkyLighting(m_Sky.GetIrradianceSRV(), m_Sky.GetSpecularSRV());
 }
 
-void RendererManager::SyncMSAAState()
+void RendererManager::RebuildPipelines(const RenderFrame& frame, bool msaaEnabled)
 {
-    const bool msaaEnabled = Diligent::UserSettings::GetInstance().GetEnableMSAA();
-    if (msaaEnabled == m_MSAAEnabled) return;
+    const auto begin = std::chrono::steady_clock::now();
 
     m_MSAAEnabled = msaaEnabled;
+    Diligent::PipelineUtils::SetMSAAEnabled(msaaEnabled);
     if (!msaaEnabled) m_MSAATarget.Release();
 
-    SelectScenePipeline(Diligent::UserSettings::GetInstance().GetRendererType());
-    InitializePipelines();
+    const Diligent::PipelineType previous = m_ScenePipelineType;
+    SelectScenePipeline(m_RequestedRenderer.value_or(Diligent::UserSettings::GetInstance().GetRendererType()));
+    m_RequestedRenderer.reset();
+
+    const std::string name = RendererName(m_ScenePipelineType);
+    std::string what = "Rebuilt " + name;
+    if (!m_PipelinesBuilt) what = "Built " + name;
+    else if (m_ScenePipelineType != previous) what = std::string("Swapped ") + RendererName(previous) + " -> " + name;
+
+    InitializePipelines(frame);
+    m_PipelineBuild = PipelineBuild{ std::move(what), SecondsSince(begin) };
+}
+
+void RendererManager::LogPipelineBuild(const RenderFrame& frame, double drawSeconds)
+{
+    if (!m_PipelineBuild) return;
+
+    const bool drewGame = std::any_of(frame.Views.begin(), frame.Views.end(),
+        [](const RenderView& view) { return view.Kind == RenderViewKind::Game; });
+
+    char times[128];
+    if (drewGame) {
+        std::snprintf(times, sizeof(times), " in %.2f s (passes %.2f s, first frame %.2f s)",
+            m_PipelineBuild->Seconds + drawSeconds, m_PipelineBuild->Seconds, drawSeconds);
+    }
+    else { // the editor viewport has its own renderer
+        std::snprintf(times, sizeof(times), " in %.2f s (passes only, the game view is not shown)", m_PipelineBuild->Seconds);
+    }
+    std::cout << "[RendererManager] " << m_PipelineBuild->What << times << std::endl;
+    m_PipelineBuild.reset();
 }
 
 void RendererManager::OnResize(Diligent::Uint32 width, Diligent::Uint32 height)
 {
     if (!m_pSwapChain) return;
 
-    // Let the swap chain handle the raw dimensions, then use the actual resolved ones
-    m_pSwapChain->Resize(width, height);
-    const auto& SCDesc = m_pSwapChain->GetDesc();
+    ThreadManager::GetInstance().RunOn(EngineThread::Render, "resize", [&] {
+        // Let the swap chain handle the raw dimensions, then use the actual resolved ones
+        m_pSwapChain->Resize(width, height);
+        const auto& SCDesc = m_pSwapChain->GetDesc();
+        m_BackBufferDesc = SCDesc;
 
-    // Prevent creating 0-sized G-Buffers when minimized or transitioning
-    if (SCDesc.Width == 0 || SCDesc.Height == 0) return;
+        // Prevent creating 0-sized G-Buffers when minimized or transitioning
+        if (SCDesc.Width == 0 || SCDesc.Height == 0) return;
 
-    if (m_pScenePipeline) m_pScenePipeline->OnResize(SCDesc.Width, SCDesc.Height);
-    if (m_pEditorPipeline) m_pEditorPipeline->OnResize(SCDesc.Width, SCDesc.Height);
+        if (m_pScenePipeline) m_pScenePipeline->OnResize(SCDesc.Width, SCDesc.Height);
+        if (m_pEditorPipeline) m_pEditorPipeline->OnResize(SCDesc.Width, SCDesc.Height);
+    });
 }
 
-void RendererManager::RenderFrame(const Diligent::RenderData& renderData)
+void RendererManager::SyncSettings(const RenderFrame& frame)
 {
-    const auto& SCDesc = m_pSwapChain->GetDesc();
-    if (SCDesc.Width == 0 || SCDesc.Height == 0) return;
+    // Not before the window has a size
+    if (!m_PipelinesBuilt && (m_BackBufferDesc.Width == 0 || m_BackBufferDesc.Height == 0)) return;
 
-    SyncMSAAState();
-    SyncSky();
+    const bool msaaEnabled = Diligent::UserSettings::GetInstance().GetEnableMSAA();
+    const bool rebuild = !m_PipelinesBuilt || m_RequestedRenderer || msaaEnabled != m_MSAAEnabled;
+    const bool skyChanged = !m_Sky.IsUpToDate(ProjectLoader::GetProjectSettings().sky, ProjectLoader::GetCurrentProjectDir(), m_SupportsRayTracing);
+    if (!rebuild && !skyChanged) return;
 
-    // The release build is the game itself, so post processing always applies here
-    const Diligent::FrameTarget backBuffer{ m_pSwapChain->GetCurrentBackBufferRTV(), m_pSwapChain->GetDepthBufferDSV(), SCDesc.Width, SCDesc.Height };
-    RenderView(backBuffer, renderData, GameViewPasses());
+    ThreadManager::GetInstance().RunOn(EngineThread::Render, "apply render settings", [&] {
+        if (rebuild) RebuildPipelines(frame, msaaEnabled);
+        SyncSky();
+    });
+}
 
-    // Leave the back buffer bound for the UI
+void RendererManager::SubmitFrame(RenderFrame frame)
+{
+    ThreadManager& threads = ThreadManager::GetInstance();
+
+    // From here until the frame is posted nothing is being drawn, so the renderer's state can be read and changed
+    threads.WaitFor(EngineThread::Render);
+    SyncSettings(frame);
+    m_BackBufferDesc = m_pSwapChain->GetDesc();
+
+    const bool wait = frame.WaitUntilDrawn;
+    const std::uint64_t number = ++m_FrameNumber;
+    threads.PostTo(EngineThread::Render, "draw frame", [this, number, frame = std::move(frame)] {
+        const auto begin = std::chrono::steady_clock::now();
+        DrawFrame(frame);
+        const double seconds = SecondsSince(begin);
+        LogPipelineBuild(frame, seconds);
+        ThreadManager::GetInstance().QueueEvent(EVENT_FRAME_RENDERED, std::make_unique<FrameEventArgs>(number, seconds, frame.Views.size()));
+    });
+    if (wait) threads.WaitFor(EngineThread::Render);
+}
+
+void RendererManager::DrawFrame(const RenderFrame& frame)
+{
+    const Diligent::FrameTarget backBuffer{ m_pSwapChain->GetCurrentBackBufferRTV(), m_pSwapChain->GetDepthBufferDSV(), m_BackBufferDesc.Width, m_BackBufferDesc.Height };
+    const bool hasBackBuffer = backBuffer.Width != 0 && backBuffer.Height != 0; // not while minimized
+    bool backBufferDrawn = false;
+
+    for (const RenderView& view : frame.Views) {
+        if (view.Kind == RenderViewKind::Editor && !m_pEditorPipeline) continue;
+
+        if (view.pTarget) {
+            if (view.pTarget->IsValid()) DrawView(view.pTarget->AsFrameTarget(), view.Data, frame, PassesFor(view.Kind, frame));
+        }
+        else if (hasBackBuffer) {
+            DrawView(backBuffer, view.Data, frame, PassesFor(view.Kind, frame));
+            backBufferDrawn = true;
+        }
+    }
+
+    // Bound for what is drawn over it, and with a clean background if no view filled it
     backBuffer.Bind(m_pImmediateContext);
+    if (!backBufferDrawn) {
+        const float clearColor[] = { 0.1f, 0.1f, 0.1f, 1.0f };
+        backBuffer.Clear(m_pImmediateContext, clearColor);
+    }
+
+    if (frame.DrawOver) frame.DrawOver(m_pImmediateContext);
+    m_pSwapChain->Present(1);
 }
 
-void RendererManager::RenderGameView(Diligent::RenderTarget* pTarget, const Diligent::RenderData& renderData)
+RendererManager::ViewPasses RendererManager::PassesFor(RenderViewKind kind, const RenderFrame& frame)
 {
-    RenderToTarget(pTarget, renderData, GameViewPasses());
-}
-
-void RendererManager::RenderEditorView(Diligent::RenderTarget* pTarget, const Diligent::RenderData& renderData)
-{
-    if (!m_pEditorPipeline) return;
-    RenderToTarget(pTarget, renderData, EditorViewPasses());
-}
-
-RendererManager::ViewPasses RendererManager::GameViewPasses()
-{
-    const Diligent::TAASettings& taa = Diligent::UserSettings::GetInstance().GetTAASettings();
-
     Diligent::PostProcessView view;
-    view.Effects = true;
-    // Stylized renderers output their final colors, so only renderers that output scene light are tone mapped
-    view.ToneMap = !m_pScenePipeline->OutputsDisplayColor();
-    return { *m_pScenePipeline, m_PostProcess, view, SelectTAA(m_GameTAA, taa.Enabled) };
-}
+    switch (kind) {
+    case RenderViewKind::Editor:
+        // No effects or grading, so the editor shows the scene as lit and stays cheap: one extra full-screen pass
+        view.Effects = false;
+        view.ToneMap = frame.Settings.hdr.apply_to_editor_view && !m_pEditorPipeline->OutputsDisplayColor();
+        return { *m_pEditorPipeline, m_EditorPostProcess, view, SelectTAA(m_EditorTAA, frame.TAA.Enabled && frame.TAA.ApplyToEditorView) };
 
-RendererManager::ViewPasses RendererManager::EditorViewPasses()
-{
-    const Diligent::TAASettings& taa = Diligent::UserSettings::GetInstance().GetTAASettings();
-
-    // No effects or grading, so the editor shows the scene as lit and stays cheap: one extra full-screen pass
-    Diligent::PostProcessView view;
-    view.Effects = false;
-    view.ToneMap = ProjectLoader::GetProjectSettings().hdr.apply_to_editor_view && !m_pEditorPipeline->OutputsDisplayColor();
-    return { *m_pEditorPipeline, m_EditorPostProcess, view, SelectTAA(m_EditorTAA, taa.Enabled && taa.ApplyToEditorView) };
-}
-
-void RendererManager::RenderToTarget(Diligent::RenderTarget* pTarget, const Diligent::RenderData& renderData, const ViewPasses& passes)
-{
-    if (!pTarget || !pTarget->IsValid()) return;
-
-    SyncMSAAState();
-    SyncSky();
-    RenderView(pTarget->AsFrameTarget(), renderData, passes);
+    case RenderViewKind::Game:
+    default:
+        view.Effects = true;
+        // Stylized renderers output their final colors, so only renderers that output scene light are tone mapped
+        view.ToneMap = !m_pScenePipeline->OutputsDisplayColor();
+        return { *m_pScenePipeline, m_PostProcess, view, SelectTAA(m_GameTAA, frame.TAA.Enabled) };
+    }
 }
 
 Diligent::TemporalAAPass* RendererManager::SelectTAA(Diligent::TemporalAAPass& pass, bool enabled)
@@ -205,9 +285,9 @@ Diligent::ITextureView* RendererManager::GetSceneDepthSRV(const Diligent::SceneP
     return pDepth->GetDefaultView(Diligent::TEXTURE_VIEW_SHADER_RESOURCE);
 }
 
-void RendererManager::RenderView(const Diligent::FrameTarget& output, const Diligent::RenderData& renderData, const ViewPasses& passes)
+void RendererManager::DrawView(const Diligent::FrameTarget& output, const Diligent::RenderData& renderData, const RenderFrame& frame, const ViewPasses& passes)
 {
-    const ProjectSettings& settings = ProjectLoader::GetProjectSettings();
+    const ProjectSettings& settings = frame.Settings;
     Diligent::ScenePipeline& scenePipeline = passes.Scene;
     Diligent::TemporalAAPass* pTAA = passes.pTAA;
 
@@ -221,8 +301,7 @@ void RendererManager::RenderView(const Diligent::FrameTarget& output, const Dili
     Diligent::RenderData jitteredData;
     const Diligent::RenderData* pSceneData = &renderData;
     if (pTAA) {
-        const Diligent::TAASettings& taa = Diligent::UserSettings::GetInstance().GetTAASettings();
-        if (Diligent::ITextureView* pTAAInputRTV = pTAA->Begin(taa, renderData.ViewMatrix, renderData.ProjectionMatrix, output.Width, output.Height)) {
+        if (Diligent::ITextureView* pTAAInputRTV = pTAA->Begin(frame.TAA, renderData.ViewMatrix, renderData.ProjectionMatrix, output.Width, output.Height)) {
             pSceneRTV = pTAAInputRTV;
             jitteredData = renderData;
             jitteredData.ProjectionMatrix = pTAA->GetJitteredProjection();
@@ -240,8 +319,7 @@ void RendererManager::RenderView(const Diligent::FrameTarget& output, const Dili
     // With MSAA the scene passes draw into the multisampled target (matching the PSOs' sample count), resolved into pSceneRTV after
     Diligent::FrameTarget scene{ pSceneRTV, output.pDSV, output.Width, output.Height };
     if (m_MSAAEnabled) {
-        const auto& SCDesc = m_pSwapChain->GetDesc();
-        m_MSAATarget.Create(m_pDevice, output.Width, output.Height, Diligent::PipelineUtils::SceneColorFormat(), SCDesc.DepthBufferFormat, Diligent::PipelineUtils::GetMSAASampleCount());
+        m_MSAATarget.Create(m_pDevice, output.Width, output.Height, Diligent::PipelineUtils::SceneColorFormat(), m_BackBufferDesc.DepthBufferFormat, Diligent::PipelineUtils::GetMSAASampleCount());
         scene = m_MSAATarget.AsFrameTarget();
     }
 

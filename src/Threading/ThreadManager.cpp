@@ -30,11 +30,12 @@ namespace {
         return false;
     }
 
-    // EventSystem::DispatchTo asks this first: an event from another thread is queued instead of dispatched there
-    bool QueueIfNotOnMainThread(const std::string& eventName, std::unique_ptr<gbe::EventArgs>& args)
+    // EventSystem::DispatchTo asks this first: an event from a thread whose subscribers couldn't touch the engine is
+    // queued instead of dispatched there
+    bool QueueWithoutEngineAccess(const std::string& eventName, std::unique_ptr<gbe::EventArgs>& args)
     {
         ThreadManager& threads = ThreadManager::GetInstance();
-        if (threads.IsMainThread()) return false;
+        if (threads.HasEngineAccess()) return false;
         threads.QueueEvent(eventName, std::move(args));
         return true;
     }
@@ -92,15 +93,15 @@ ThreadManager::~ThreadManager()
     StopAllThreads();
 }
 
-void ThreadManager::Initialize(unsigned int jobThreadCount)
+void ThreadManager::Initialize(unsigned int jobThreadCount, bool separateEngineThreads)
 {
     if (m_Initialized) return;
-    m_MainThreadId = std::this_thread::get_id();
-    gbe::EventSystem::SetDispatchRouter(&QueueIfNotOnMainThread);
+    m_EngineThreads.Start(separateEngineThreads);
+    gbe::EventSystem::SetDispatchRouter(&QueueWithoutEngineAccess);
 
     if (jobThreadCount == 0) {
         const unsigned int processors = std::thread::hardware_concurrency(); // 0 if unknown
-        // One is left for the main thread
+        // One is left for Main. Render and the UI threads share what the jobs leave: they work in turns with Main much of the time
         jobThreadCount = std::clamp(processors > 1 ? processors - 1 : 1u, 1u, kMaxDefaultJobThreads);
     }
 
@@ -118,7 +119,8 @@ void ThreadManager::Initialize(unsigned int jobThreadCount)
     }
 
     m_Initialized = true;
-    std::cout << "[Threading] " << m_JobThreads.size() << " job threads" << std::endl;
+    std::cout << "[Threading] " << (separateEngineThreads ? "Main, Render, UI and Game UI threads, " : "Main thread only, ")
+        << m_JobThreads.size() << " job threads" << std::endl;
 }
 
 void ThreadManager::Shutdown()
@@ -160,6 +162,9 @@ void ThreadManager::StopAllThreads()
 
     m_Workers.clear();
     m_JobThreads.clear();
+
+    // Last, since the others may post to them. A frame that is being drawn is finished.
+    m_EngineThreads.Stop();
     gbe::EventSystem::SetDispatchRouter(nullptr);
 }
 
@@ -238,8 +243,8 @@ std::size_t ThreadManager::GetPendingJobCount() const
 
 bool ThreadManager::AdoptWorker(std::unique_ptr<WorkerThread> worker)
 {
-    if (!m_Initialized || !IsMainThread()) {
-        std::cerr << "[Threading] '" << worker->GetName() << "' not created: needs an initialized ThreadManager and the main thread" << std::endl;
+    if (!m_Initialized || !HasEngineAccess()) {
+        std::cerr << "[Threading] '" << worker->GetName() << "' not created: needs an initialized ThreadManager and the engine access" << std::endl;
         return false;
     }
 
@@ -284,7 +289,7 @@ WorkerThread* ThreadManager::FindWorker(const std::string& name) const
 
 bool ThreadManager::DestroyWorker(const std::string& name)
 {
-    if (!IsMainThread()) return false;
+    if (!HasEngineAccess()) return false;
 
     const auto found = std::find_if(m_Workers.begin(), m_Workers.end(),
         [&name](const std::unique_ptr<WorkerThread>& worker) { return worker->GetName() == name; });
@@ -311,7 +316,7 @@ void ThreadManager::QueueEvent(std::string eventName, std::unique_ptr<gbe::Event
 
 std::size_t ThreadManager::PumpMainThread()
 {
-    if (!IsMainThread()) {
+    if (!IsMainThread() || !HasEngineAccess()) {
         std::cerr << "[Threading] PumpMainThread ignored: not on the main thread" << std::endl;
         return 0;
     }

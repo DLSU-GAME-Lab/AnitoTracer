@@ -9,3 +9,5 @@ add_library(gbe::filedialogue ALIAS ${CUR_TARGET_NAME})
 
 target_include_directories(${CUR_TARGET_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(${CUR_TARGET_NAME} PUBLIC nfd)
+# File dialogs open on the main thread, whichever thread asks
+target_link_libraries(${CUR_TARGET_NAME} PRIVATE anito::threading)

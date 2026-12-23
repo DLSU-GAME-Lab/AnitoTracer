@@ -16,16 +16,14 @@
 
 #include "ThreadManager.hpp"
 
-namespace {
-    void NameCurrentThread(const std::string& name)
-    {
+void WorkerThread::NameCurrentThread(const std::string& name)
+{
 #ifdef _WIN32
-        const std::wstring wide(name.begin(), name.end());
-        SetThreadDescription(GetCurrentThread(), wide.c_str());
+    const std::wstring wide(name.begin(), name.end());
+    SetThreadDescription(GetCurrentThread(), wide.c_str());
 #else
-        (void)name;
+    (void)name;
 #endif
-    }
 }
 
 WorkerThread::WorkerThread(std::string name)

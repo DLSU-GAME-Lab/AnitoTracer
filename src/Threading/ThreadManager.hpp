@@ -9,6 +9,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -18,10 +19,19 @@
 
 #include "EventDefines.hpp"
 #include "Args/ThreadEventArgs.hpp"
+#include "ScopedSubscription.hpp"
+#include "EngineThreads.hpp"
 #include "WorkerThread.hpp"
 
-// Owns every thread the engine makes, and the way back from them to the main thread. readme.md is the guide; in short:
+// Owns every thread the engine has. readme.md is the guide; in short:
 //
+// The engine threads run the program itself: Main, Render, UI and Game UI (EngineThreads.hpp).
+//   RunOn         has one of them do something and waits for it
+//   PostTo        has one of them do something and goes on
+//   WaitFor       waits until one of them has nothing to do
+//   SubscribeOn   handles an event on one of them
+//
+// The worker threads do the rest beside them.
 //   Submit        a piece of work that ends soon and only computes, or reads a file: runs on the shared job threads
 //   StartThread   a piece of work that blocks for long (waits for a process, a socket): runs on a thread of its own
 //   CreateWorker  a thread that lives on: a QueueThread, or your own class derived from WorkerThread
@@ -30,25 +40,61 @@
 // Submit and StartThread take an optional last argument, onDone: called on the main thread with what the work returned.
 //
 // Rules for work on another thread:
-//  - Engine objects and the immediate device context are main thread only. Hand results back through onDone, the returned
-//    future or PostToMainThread.
+//  - Engine objects are for the one thread that has the engine access (HasEngineAccess): Main, or the thread Main waits for
+//    in RunOn. Workers never have it. Hand results back through onDone, the returned future or PostToMainThread.
+//  - The device context is Render's while a frame is drawn. WaitFor(EngineThread::Render) first, to use it elsewhere or to
+//    change or delete what a frame may be drawing. The asset loaders do so before every commit.
 //  - Don't wait for another job from inside a job: with every job thread waiting, none is left to run it.
 //  - Don't wait for the main thread from inside a job: the main thread may be waiting for that job.
-//  - Events need no care: EventSystem::DispatchTo called on another thread queues the event, so subscribers always run
-//    on the main thread.
+//  - Events need no care: EventSystem::DispatchTo called without the engine access queues the event, so subscribers always
+//    run where they may touch the engine.
 class ThreadManager {
 public:
     static ThreadManager& GetInstance();
 
-    // Both from the main thread; Initialize records which thread that is. 0 = choose from the processor.
-    void Initialize(unsigned int jobThreadCount = 0);
+    // Both from the main thread; Initialize records which thread that is.
+    // jobThreadCount: 0 = choose from the processor. separateEngineThreads: false has Main do the work of the other engine
+    // threads itself, in the same order, to find out whether a bug comes from the threads (--single-thread on the command line).
+    void Initialize(unsigned int jobThreadCount = 0, bool separateEngineThreads = true);
     // Finishes the queued jobs, stops every thread, then delivers what is left for the main thread
     void Shutdown();
 
     bool IsInitialized() const { return m_Initialized; }
-    // Before Initialize there is no other thread, so whoever asks is the main thread
-    bool IsMainThread() const { return m_MainThreadId == std::thread::id{} || std::this_thread::get_id() == m_MainThreadId; }
     std::size_t GetJobThreadCount() const { return m_JobThreads.size(); }
+
+    // ---- Engine threads ----
+
+    // True if this thread may touch engine objects now: the question to ask before doing so. Main may, except while it
+    // waits in RunOn; then the thread it waits for may.
+    bool HasEngineAccess() const { return m_EngineThreads.HasAccess(); }
+    // True if this is that very thread. For what belongs to a thread, like a window to the one that made it.
+    // With no separate thread for it, its work runs on Main and this is false.
+    bool IsOn(EngineThread thread) const { return m_EngineThreads.IsOn(thread); }
+    bool IsMainThread() const { return !m_Initialized || IsOn(EngineThread::Main); }
+    bool HasThread(EngineThread thread) const { return m_EngineThreads.IsSeparate(thread); }
+
+    // Has the thread do work and waits for it. Returns what work returned; what it threw is thrown here.
+    // The caller needs the engine access, and work has it meanwhile, so work may do whatever the caller may.
+    // Runs work at once if this is that thread already. Can be nested, also back to a thread that is waiting.
+    template <typename F>
+    std::invoke_result_t<F&> RunOn(EngineThread thread, std::string name, F&& work);
+
+    // Has the thread do work after what it already has to do, and returns at once. Any thread may call it.
+    // Work has no engine access, except on Main, where it runs in the next PumpMainThread: give it copies of what it needs.
+    // If it throws, EVENT_JOB_FAILED is raised.
+    template <typename F>
+    void PostTo(EngineThread thread, std::string name, F&& work);
+
+    // Waits until the thread has done everything it was given. With the engine access only, which is also what keeps
+    // others from giving it more: after WaitFor(EngineThread::Render) no frame is drawn until the caller lets Main go on.
+    void WaitFor(EngineThread thread) { m_EngineThreads.WaitFor(thread); }
+
+    // Handles an event on one of the engine threads, as work posted to it with a copy of the arguments. For Main, a
+    // ScopedSubscription is simpler and calls the handler at once.
+    // Ending the subscription doesn't take back what is posted: WaitFor the thread before deleting what handler uses.
+    template <typename TArgs, typename F>
+    gbe::ScopedSubscription SubscribeOn(EngineThread thread, const std::string& eventName, F&& handler);
+
     // True while this thread is running a job (also a job that was run on its caller)
     static bool IsInsideJob();
 
@@ -67,7 +113,7 @@ public:
     void WaitIdle(); // blocks until no job is queued or running. Not from a job.
     std::size_t GetPendingJobCount() const; // queued and running
 
-    // ---- Threads of their own (main thread only) ----
+    // ---- Threads of their own (with the engine access only) ----
 
     // Runs work(std::stop_token) once on a new thread. Shutdown waits for it, so work that can be cut short should watch
     // the token. onDone as in Submit; if work throws, EVENT_THREAD_FAILED is raised instead.
@@ -85,9 +131,9 @@ public:
 
     // ---- Back to the main thread (callable from any thread) ----
 
-    // The name is for the message if work throws (EVENT_JOB_FAILED)
+    // PostTo(EngineThread::Main). The name is for the message if work throws (EVENT_JOB_FAILED)
     void PostToMainThread(std::string name, std::function<void()> work);
-    // Dispatched by the next PumpMainThread, also when called on the main thread (EventSystem::DispatchTo dispatches at once there)
+    // Dispatched by the next PumpMainThread, also when called with the engine access (EventSystem::DispatchTo dispatches at once then)
     void QueueEvent(std::string eventName, std::unique_ptr<gbe::EventArgs> args);
     // Main thread: runs the posted work and dispatches the queued events, in the order they arrived.
     // What arrives while it runs waits for the next call. Returns how many it handled. AnitoTracer_App calls it once a frame.
@@ -127,7 +173,7 @@ private:
     void RunThenPost(const std::string& name, Work&& work, std::shared_ptr<Done> onDone);
 
     std::atomic<bool> m_Initialized{ false };
-    std::thread::id m_MainThreadId;
+    EngineThreads m_EngineThreads;
 
     // Jobs, guarded by m_JobMutex
     mutable std::mutex m_JobMutex;
@@ -143,13 +189,51 @@ private:
     std::mutex m_MainMutex;
     std::vector<MainThreadItem> m_MainQueue;
 
-    // Changed on the main thread only. Declared last: the threads go before what they use.
+    // Changed with the engine access only. Declared last: the threads go before what they use.
     std::vector<std::unique_ptr<JobWorker>> m_JobThreads;
     std::vector<std::unique_ptr<WorkerThread>> m_Workers;
     std::atomic<std::uint64_t> m_LastThreadId{ 0 }; // tells StartThread's threads apart: a name can be used again
 };
 
 // ---------------------------------------------------------------------------------------------------------------
+
+template <typename F>
+std::invoke_result_t<F&> ThreadManager::RunOn(EngineThread thread, std::string name, F&& work)
+{
+    using Result = std::invoke_result_t<F&>;
+    static_assert(!std::is_reference_v<Result>, "RunOn: return a pointer or a copy");
+
+    if constexpr (std::is_void_v<Result>) {
+        m_EngineThreads.Run(thread, std::move(name), [&work] { work(); });
+    }
+    else {
+        std::optional<Result> result;
+        m_EngineThreads.Run(thread, std::move(name), [&work, &result] { result.emplace(work()); });
+        return std::move(*result);
+    }
+}
+
+template <typename F>
+void ThreadManager::PostTo(EngineThread thread, std::string name, F&& work)
+{
+    auto callable = std::make_shared<std::decay_t<F>>(std::forward<F>(work));
+    std::function<void()> task = [callable = std::move(callable)] { (*callable)(); };
+
+    if (thread == EngineThread::Main) PostToMainThread(std::move(name), std::move(task));
+    else m_EngineThreads.Post(thread, std::move(name), std::move(task));
+}
+
+template <typename TArgs, typename F>
+gbe::ScopedSubscription ThreadManager::SubscribeOn(EngineThread thread, const std::string& eventName, F&& handler)
+{
+    static_assert(std::is_copy_constructible_v<TArgs>, "SubscribeOn copies the arguments: they are gone when the thread gets to them");
+
+    auto shared = std::make_shared<std::decay_t<F>>(std::forward<F>(handler));
+    return gbe::ScopedSubscription::Create<TArgs>(eventName, [this, thread, eventName, shared](const TArgs* args) {
+        PostTo(thread, eventName, [shared, copy = *args] { (*shared)(&copy); });
+    });
+}
+
 // Callables are kept in shared_ptrs below so that ones that can only be moved (a captured unique_ptr, say) still fit in
 // a std::function.
 

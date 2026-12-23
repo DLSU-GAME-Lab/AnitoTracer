@@ -46,6 +46,9 @@ protected:
 
 private:
     friend class ThreadManager;
+    friend class EngineThreads;
+
+    static void NameCurrentThread(const std::string& name); // what the debugger shows
 
     bool Start(); // false if the thread could not be created
     void Stop();  // asks, then waits until Run has returned

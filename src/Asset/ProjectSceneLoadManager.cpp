@@ -85,8 +85,8 @@ ProjectSceneLoadManager& ProjectSceneLoadManager::GetInstance()
 
 bool ProjectSceneLoadManager::CheckMainThread(const char* what) const
 {
-	if (ThreadManager::GetInstance().IsMainThread()) return true;
-	std::cerr << "[Loading] ProjectSceneLoadManager::" << what << " is for the main thread only" << std::endl;
+	if (ThreadManager::GetInstance().HasEngineAccess()) return true;
+	std::cerr << "[Loading] ProjectSceneLoadManager::" << what << " is for the thread with the engine access only" << std::endl;
 	return false;
 }
 
@@ -234,7 +234,7 @@ bool ProjectSceneLoadManager::WaitAll()
 
 std::size_t ProjectSceneLoadManager::Pump()
 {
-	if (m_Queue.empty() || m_ApplyDepth > 0 || !ThreadManager::GetInstance().IsMainThread()) return 0;
+	if (m_Queue.empty() || m_ApplyDepth > 0 || !ThreadManager::GetInstance().HasEngineAccess()) return 0;
 
 	Request& front = *m_Queue.front();
 	if (!front.ready && front.ticket.IsValid()) {

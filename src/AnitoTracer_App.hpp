@@ -72,7 +72,7 @@ private:
     void Update();
     void Render();
     void UpdateCameraControls();
-    void HandleObjectPicking(const Diligent::SwapChainDesc& SCDesc, const class RenderData& renderData);
+    void HandleObjectPicking(const RenderData& renderData);
 
     //Event handlers
     void HandleInitializeEvent(const gbe::EventArgs* args);

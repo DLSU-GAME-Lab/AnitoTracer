@@ -24,6 +24,7 @@ set(${CUR_TARGET_NAME}_src
 	SceneConstants.hpp
 	SceneConstants.cpp
 
+	RenderFrame.hpp
 	RendererManager.hpp
 	RendererManager.cpp
 

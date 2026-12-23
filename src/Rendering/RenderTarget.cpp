@@ -1,4 +1,5 @@
 #include "RenderTarget.hpp"
+#include "ThreadManager.hpp"
 
 namespace Diligent {
 
@@ -19,6 +20,8 @@ namespace Diligent {
             m_ColorFormat == colorFmt && m_DepthFormat == depthFmt && m_SampleCount == sampleCount &&
             m_ShownInUI == shownInUI) return; // Nothing changed
 
+        // The frame that is being drawn may still use the old textures
+        ThreadManager::GetInstance().WaitFor(EngineThread::Render);
         Release();
 
         m_Width = width;
